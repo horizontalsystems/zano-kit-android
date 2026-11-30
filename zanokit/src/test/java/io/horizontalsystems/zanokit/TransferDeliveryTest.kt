@@ -211,6 +211,21 @@ class TransferDeliveryTest {
         }
     }
 
+    // The request in flight is cancelled with the deadline, not left to run out its own timeout
+    @Test
+    fun deadlineCutsShortADaemonThatNeverAnswers() = runBlocking {
+        val mute = daemon(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE), MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        val patient = DaemonRpc(Proxy.NO_PROXY, timeoutMs = 20_000)
+        val delivery = TransferDelivery(patient::broadcast, patient::hasTransaction, mute.address(), otherDaemons = emptyList(), timeoutMs = 300)
+
+        val started = System.nanoTime()
+        val result = delivery.deliver(signed)
+        val tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+
+        assertEquals(Delivery.Unsettled, result)
+        assertTrue("took $tookMs ms", tookMs < 5_000)
+    }
+
     // Tor: the calls go where the engine's go
 
     /** Accepts one SOCKS5 client, notes where it asks to be connected, and refuses. */

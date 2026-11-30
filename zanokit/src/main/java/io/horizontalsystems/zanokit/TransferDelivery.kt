@@ -1,16 +1,20 @@
 package io.horizontalsystems.zanokit
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 /**
  * A transfer the engine built and signed, taken from the error of a broadcast that did not end
@@ -76,21 +80,36 @@ internal class DaemonRpc(proxy: Proxy, timeoutMs: Long = TIMEOUT_MS) {
         }
     }
 
-    private suspend fun call(daemonAddress: String, method: String, params: JSONObject): JSONObject? =
-        withContext(Dispatchers.IO) {
-            try {
-                val body = JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", method).put("params", params)
-                val request = Request.Builder()
-                    .url(NodePinger.url(daemonAddress))
-                    .post(body.toString().toRequestBody(jsonMediaType))
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    response.body?.string()?.takeIf { response.isSuccessful }?.let { JSONObject(it) }
-                }
-            } catch (e: Exception) {
-                null
-            }
+    // Cancelling the coroutine cancels the request in flight, so a caller's deadline is not
+    // held up by a daemon that never answers
+    private suspend fun call(daemonAddress: String, method: String, params: JSONObject): JSONObject? {
+        val request = try {
+            val body = JSONObject().put("jsonrpc", "2.0").put("id", 0).put("method", method).put("params", params)
+            Request.Builder()
+                .url(NodePinger.url(daemonAddress))
+                .post(body.toString().toRequestBody(jsonMediaType))
+                .build()
+        } catch (_: Exception) {
+            return null
         }
+
+        return suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resume(null)
+
+                override fun onResponse(call: Call, response: Response) {
+                    val answer = try {
+                        response.use { it.body?.string()?.takeIf { _ -> it.isSuccessful }?.let(::JSONObject) }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    continuation.resume(answer)
+                }
+            })
+        }
+    }
 
     companion object {
         private const val TIMEOUT_MS = 8_000L
