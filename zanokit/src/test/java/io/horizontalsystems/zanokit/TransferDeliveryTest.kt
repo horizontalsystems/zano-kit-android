@@ -29,9 +29,11 @@ class TransferDeliveryTest {
 
     private val took = mutableSetOf<String>()      // daemons that take a broadcast
     private val have = mutableSetOf<String>()      // daemons that have the transaction
+    private val silent = mutableSetOf<String>()    // daemons that do not say whether they have it
     private val calls = mutableListOf<String>()
 
-    private fun delivery(vararg daemons: String, timeoutMs: Long = 30_000, slow: Boolean = false) = TransferDelivery(
+    // "a" is the wallet's own daemon
+    private fun delivery(vararg others: String, timeoutMs: Long = 30_000, slow: Boolean = false) = TransferDelivery(
         broadcast = { daemon, blob ->
             calls.add("broadcast $daemon $blob")
             if (slow) delay(60_000)
@@ -39,17 +41,20 @@ class TransferDeliveryTest {
         },
         hasTransaction = { daemon, id ->
             calls.add("has $daemon $id")
-            daemon in have
+            if (daemon in silent) null else daemon in have
         },
-        daemonAddresses = daemons.toList(),
+        ownDaemon = "a",
+        otherDaemons = others.toList(),
         timeoutMs = timeoutMs,
     )
+
+    private val refused = SignedTransfer(hash, blobHex = null)
 
     @Test
     fun daemonThatTakesTheSameBytesSettlesIt() = runBlocking {
         took.add("b")
 
-        assertEquals("b", delivery("b", "a").deliver(signed))
+        assertEquals(Delivery.Taken("b"), delivery("b").deliver(signed))
         assertEquals(listOf("broadcast b 04abcdef"), calls)
     }
 
@@ -58,38 +63,66 @@ class TransferDeliveryTest {
     fun daemonThatRefusesTheBytesButHasTheTransactionSettlesIt() = runBlocking {
         have.add("b")
 
-        assertEquals("b", delivery("b", "a").deliver(signed))
+        assertEquals(Delivery.Taken("b"), delivery("b").deliver(signed))
         assertEquals(listOf("broadcast b 04abcdef", "has b $hash"), calls)
     }
 
+    // The other daemons first: the wallet's own has just failed to answer
     @Test
-    fun nextDaemonIsTriedWhenOneDoesNotHelp() = runBlocking {
+    fun ownDaemonIsTriedAfterTheOthers() = runBlocking {
         took.add("a")
 
-        assertEquals("a", delivery("b", "a").deliver(signed))
+        assertEquals(Delivery.Taken("a"), delivery("b").deliver(signed))
         assertEquals(listOf("broadcast b 04abcdef", "has b $hash", "broadcast a 04abcdef"), calls)
     }
 
+    // Not "not found": a daemon that took the lost broadcast may only relay it later
     @Test
-    fun transferNoDaemonTakesOrHasStaysUnsettled() = runBlocking {
-        assertNull(delivery("b", "a").deliver(signed))
-    }
-
-    // A transaction the daemon refused comes without its bytes: it can only be asked for
-    @Test
-    fun transferWithoutBytesIsOnlyAskedFor() = runBlocking {
-        took.add("b")
-        have.add("a")
-
-        assertEquals("a", delivery("b", "a").deliver(SignedTransfer(hash, blobHex = null)))
-        assertEquals(listOf("has b $hash", "has a $hash"), calls)
+    fun bytesNoDaemonTakesOrHasStayUnsettled() = runBlocking {
+        assertEquals(Delivery.Unsettled, delivery("b").deliver(signed))
     }
 
     @Test
     fun daemonsThatTakeTooLongLeaveItUnsettled() = runBlocking {
         took.add("b")
 
-        assertNull(delivery("b", timeoutMs = 100, slow = true).deliver(signed))
+        assertEquals(Delivery.Unsettled, delivery("b", timeoutMs = 100, slow = true).deliver(signed))
+    }
+
+    // A transaction the daemon refused comes without its bytes: it can only be asked for
+
+    @Test
+    fun refusedTransactionItsDaemonHasIsTaken() = runBlocking {
+        have.add("a")
+
+        assertEquals(Delivery.Taken("a"), delivery("b").deliver(refused))
+        assertEquals(listOf("has a $hash"), calls)
+    }
+
+    // The daemon that refused it is the one a broadcast would have reached
+    @Test
+    fun refusedTransactionItsDaemonDoesNotHaveIsNotFound() = runBlocking {
+        have.add("b")
+
+        assertEquals(Delivery.NotFound, delivery("b").deliver(refused))
+        assertEquals(listOf("has a $hash"), calls)
+    }
+
+    @Test
+    fun otherDaemonsAreAskedWhenItsDaemonDoesNotSay() = runBlocking {
+        silent.add("a")
+        have.add("c")
+
+        assertEquals(Delivery.Taken("c"), delivery("b", "c").deliver(refused))
+        assertEquals(listOf("has a $hash", "has b $hash", "has c $hash"), calls)
+    }
+
+    // That the others do not have it proves nothing while its own daemon does not say
+    @Test
+    fun refusedTransactionNoDaemonSaysAnythingAboutStaysUnsettled() = runBlocking {
+        silent.add("a")
+
+        assertEquals(Delivery.Unsettled, delivery("b").deliver(refused))
     }
 
     // The daemon calls themselves
@@ -148,22 +181,33 @@ class TransferDeliveryTest {
     fun transactionTheDaemonHasIsFound() = runBlocking {
         val daemon = daemon(json("""{"id":0,"jsonrpc":"2.0","result":{"status":"OK","tx_info":{"id":"$hash","keeper_block":-1}}}"""))
 
-        assertTrue(direct.hasTransaction(daemon.address(), hash))
+        assertEquals(true, direct.hasTransaction(daemon.address(), hash))
 
         val body = JSONObject(daemon.takeRequest(1, TimeUnit.SECONDS)!!.body.readUtf8())
         assertEquals("get_tx_details", body.getString("method"))
         assertEquals(hash, body.getJSONObject("params").getString("tx_hash"))
     }
 
-    // The first answer is what node.zano.org gives for a transaction it does not know
+    // What node.zano.org gives for a transaction it does not know
     @Test
     fun transactionTheDaemonDoesNotHaveIsNotFound() = runBlocking {
+        val daemon = daemon(json("""{"error":{"code":-14,"message":"tx is not found"},"id":0,"jsonrpc":"2.0","method":"get_tx_details"}"""))
+
+        assertEquals(false, direct.hasTransaction(daemon.address(), hash))
+    }
+
+    // Only "not found" says the daemon does not have it
+    @Test
+    fun answerThatDoesNotSayIsNoAnswer() = runBlocking {
         listOf(
-            json("""{"error":{"code":-14,"message":"tx is not found"},"id":0,"jsonrpc":"2.0","method":"get_tx_details"}"""),
             json("""{"id":0,"jsonrpc":"2.0","result":{"status":"OK"}}"""),
+            json("""{"id":0,"jsonrpc":"2.0","result":{"status":"BUSY"}}"""),
+            json("""{"error":{"code":-9,"message":"Core is busy."},"id":0,"jsonrpc":"2.0"}"""),
+            json("<html>502 Bad Gateway</html>"),
+            MockResponse().setResponseCode(500).setBody("""{"error":{"code":-14,"message":"tx is not found"}}"""),
             MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE),
         ).forEach { response ->
-            assertFalse(response.toString(), direct.hasTransaction(daemon(response).address(), hash))
+            assertNull(response.toString(), direct.hasTransaction(daemon(response).address(), hash))
         }
     }
 
@@ -206,7 +250,7 @@ class TransferDeliveryTest {
         val rpc = DaemonRpc(socksProxy(asked), timeoutMs = 3_000)
 
         assertFalse(rpc.broadcast("https://node.zano.invalid", "04abcdef"))
-        assertFalse(rpc.hasTransaction("http://node.zano.invalid:8081", hash))
+        assertNull(rpc.hasTransaction("http://node.zano.invalid:8081", hash))
 
         assertEquals(listOf("name node.zano.invalid:443", "name node.zano.invalid:8081"), asked.toList())
     }

@@ -61,11 +61,19 @@ internal class DaemonRpc(proxy: Proxy, timeoutMs: Long = TIMEOUT_MS) {
         return result?.optString("status") == STATUS_OK
     }
 
-    /** Whether the daemon has the transaction, in a block or in its pool. */
-    suspend fun hasTransaction(daemonAddress: String, hash: String): Boolean {
+    /**
+     * Whether the daemon has the transaction, in a block or in its pool. Null when it did not
+     * say: it could not be reached, or it answered something else, as a daemon that is busy does.
+     */
+    suspend fun hasTransaction(daemonAddress: String, hash: String): Boolean? {
         val params = JSONObject().put("tx_hash", hash)
-        val result = call(daemonAddress, "get_tx_details", params)?.optJSONObject("result")
-        return result?.optString("status") == STATUS_OK && result.optJSONObject("tx_info") != null
+        val answer = call(daemonAddress, "get_tx_details", params) ?: return null
+        val result = answer.optJSONObject("result")
+        return when {
+            result?.optString("status") == STATUS_OK && result.optJSONObject("tx_info") != null -> true
+            answer.optJSONObject("error")?.optInt("code") == CODE_NOT_FOUND -> false
+            else -> null
+        }
     }
 
     private suspend fun call(daemonAddress: String, method: String, params: JSONObject): JSONObject? =
@@ -87,8 +95,26 @@ internal class DaemonRpc(proxy: Proxy, timeoutMs: Long = TIMEOUT_MS) {
     companion object {
         private const val TIMEOUT_MS = 8_000L
         private const val STATUS_OK = "OK"
+
+        // The daemon's CORE_RPC_ERROR_CODE_NOT_FOUND: "tx is not found"
+        private const val CODE_NOT_FOUND = -14
         private val jsonMediaType = "application/json".toMediaType()
     }
+}
+
+/** What the daemons made of a transfer the kit tried to settle. */
+internal sealed class Delivery {
+    /** This daemon took the transfer or has it: it is in the network. */
+    data class Taken(val daemonAddress: String) : Delivery()
+
+    /**
+     * The wallet's own daemon answered that it does not have the transfer. Only said of a
+     * transfer that daemon refused: it is the one a broadcast would have reached.
+     */
+    object NotFound : Delivery()
+
+    /** No daemon took it or has it, and none could say it is not out there. */
+    object Unsettled : Delivery()
 }
 
 /**
@@ -97,26 +123,43 @@ internal class DaemonRpc(proxy: Proxy, timeoutMs: Long = TIMEOUT_MS) {
  * twice, and each is asked whether it has it. One daemon that took it or has it is enough: the
  * transfer is in the network.
  *
- * @param daemonAddresses the daemons to go through, in order.
+ * @param ownDaemon the daemon the wallet is on, which the engine broadcast through.
+ * @param otherDaemons the other daemons the kit may use, in order.
  */
 internal class TransferDelivery(
     private val broadcast: suspend (daemonAddress: String, blobHex: String) -> Boolean,
-    private val hasTransaction: suspend (daemonAddress: String, hash: String) -> Boolean,
-    private val daemonAddresses: List<String>,
+    private val hasTransaction: suspend (daemonAddress: String, hash: String) -> Boolean?,
+    private val ownDaemon: String,
+    private val otherDaemons: List<String>,
     private val timeoutMs: Long = TIMEOUT_MS,
 ) {
-    constructor(rpc: DaemonRpc, daemonAddresses: List<String>) : this(rpc::broadcast, rpc::hasTransaction, daemonAddresses)
+    constructor(rpc: DaemonRpc, ownDaemon: String, otherDaemons: List<String>) :
+        this(rpc::broadcast, rpc::hasTransaction, ownDaemon, otherDaemons)
 
-    /**
-     * The daemon that took the transfer or has it. Null says nothing: it may still be out there.
-     */
-    suspend fun deliver(transfer: SignedTransfer): String? =
+    suspend fun deliver(transfer: SignedTransfer): Delivery =
         withTimeoutOrNull(timeoutMs) {
-            daemonAddresses.firstOrNull { daemon ->
-                // A daemon answers a transaction it already holds in a block with a refusal,
-                // so a broadcast that was not taken is followed by the question
-                (transfer.blobHex != null && broadcast(daemon, transfer.blobHex)) || hasTransaction(daemon, transfer.hash)
-            }
+            if (transfer.blobHex == null) lookUp(transfer.hash) else handOver(transfer.hash, transfer.blobHex)
+        } ?: Delivery.Unsettled
+
+    // An unanswered broadcast. The other daemons first: the wallet's own has just failed to
+    // answer, and a transaction any daemon takes reaches the rest of the network. A daemon
+    // answers a transaction it already holds in a block with a refusal, so a broadcast that
+    // was not taken is followed by the question.
+    private suspend fun handOver(hash: String, blobHex: String): Delivery =
+        (otherDaemons + ownDaemon)
+            .firstOrNull { broadcast(it, blobHex) || hasTransaction(it, hash) == true }
+            ?.let { Delivery.Taken(it) }
+            ?: Delivery.Unsettled
+
+    // A transaction the wallet's daemon refused, which comes without its bytes. That daemon is
+    // the one an earlier broadcast would have reached, so its answer settles it; the others are
+    // asked only when it gives none.
+    private suspend fun lookUp(hash: String): Delivery =
+        when (hasTransaction(ownDaemon, hash)) {
+            true -> Delivery.Taken(ownDaemon)
+            false -> Delivery.NotFound
+            null -> otherDaemons.firstOrNull { hasTransaction(it, hash) == true }?.let { Delivery.Taken(it) }
+                ?: Delivery.Unsettled
         }
 
     companion object {
@@ -140,7 +183,7 @@ internal class SendFlow(
     private val transfer: suspend () -> String,
     private val otherDaemonThatAnswers: suspend () -> String?,
     private val setDaemon: (String) -> Unit,
-    private val deliver: suspend (SignedTransfer) -> String?,
+    private val deliver: suspend (SignedTransfer) -> Delivery,
 ) {
     suspend fun run(): SendResult =
         try {
@@ -172,8 +215,16 @@ internal class SendFlow(
             // its answer was lost, or it refused a repeat of a broadcast it already had. The
             // engine names the transaction, so it is settled with the daemons directly.
             val signed = error.transfer ?: throw error
-            val daemon = deliver(signed) ?: throw error
-            setDaemon(daemon)
-            signed.hash
+            when (val delivery = deliver(signed)) {
+                is Delivery.Taken -> {
+                    setDaemon(delivery.daemonAddress)
+                    signed.hash
+                }
+                // The daemon that refused it does not have it: it never went out
+                Delivery.NotFound -> throw error
+                // No daemon said. A refusal is then no proof either: it may be out there
+                Delivery.Unsettled -> throw error as? BroadcastUnconfirmedException
+                    ?: BroadcastUnconfirmedException(error.message, signed)
+            }
         }
 }

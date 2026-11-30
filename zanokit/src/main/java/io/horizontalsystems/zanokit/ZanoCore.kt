@@ -487,11 +487,11 @@ class ZanoCore(
         return NodePinger(socksProxy).ping(others).filter { it.isValid }.minByOrNull { it.responseTime }?.daemonAddress
     }
 
-    // The other daemons first: the wallet's own has just failed to answer, and a transaction any
-    // daemon takes reaches the rest of the network. Through the proxy the engine was started with.
+    // Through the proxy the engine was started with
     private fun transferDelivery() = TransferDelivery(
         DaemonRpc(socksProxy),
-        (fallbackDaemonAddresses() - daemonAddress) + daemonAddress,
+        ownDaemon = daemonAddress,
+        otherDaemons = fallbackDaemonAddresses() - daemonAddress,
     )
 
     fun getBalance(assetId: String): BalanceInfo? = storage.getBalance(assetId)

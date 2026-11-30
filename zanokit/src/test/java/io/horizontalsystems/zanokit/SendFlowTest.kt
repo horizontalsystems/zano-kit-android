@@ -17,7 +17,7 @@ class SendFlowTest {
     private val tries = ArrayDeque<() -> String>()
     private var built = 0
     private var otherDaemon: String? = "node-b"
-    private var deliveredBy: String? = null
+    private var delivery: Delivery = Delivery.Unsettled
     private val daemons = mutableListOf<String>()
     private val delivered = mutableListOf<SignedTransfer>()
 
@@ -31,7 +31,7 @@ class SendFlowTest {
             setDaemon = { daemons.add(it) },
             deliver = {
                 delivered.add(it)
-                deliveredBy
+                delivery
             },
         ).run()
     }
@@ -77,7 +77,7 @@ class SendFlowTest {
     // The same signed bytes go to the daemons; the wallet follows them
     @Test
     fun unansweredBroadcastADaemonSettlesIsSent() {
-        deliveredBy = "node-c"
+        delivery = Delivery.Taken("node-c")
         tries.add { throw unanswered() }
 
         assertEquals(SendResult.Sent(hash), send())
@@ -108,7 +108,7 @@ class SendFlowTest {
     // On the second daemon the broadcast goes unanswered: settled, not built a third time
     @Test
     fun unansweredBroadcastAfterAMoveIsSettledToo() {
-        deliveredBy = "node-c"
+        delivery = Delivery.Taken("node-c")
         tries.add { throw unreachable }
         tries.add { throw unanswered() }
 
@@ -120,18 +120,30 @@ class SendFlowTest {
     // A refused transaction may be a repeat of one the daemon took
     @Test
     fun rejectedTransactionADaemonHasIsSent() {
-        deliveredBy = "node-a"
+        delivery = Delivery.Taken("node-a")
         tries.add { throw SendFailedException("rejected by daemon", SignedTransfer(hash, null)) }
 
         assertEquals(SendResult.Sent(hash), send())
     }
 
     @Test
-    fun rejectedTransactionNoDaemonHasIsNotSent() {
+    fun rejectedTransactionItsDaemonDoesNotHaveIsNotSent() {
+        delivery = Delivery.NotFound
         tries.add { throw SendFailedException("rejected by daemon", SignedTransfer(hash, null)) }
 
         assertEquals(SendResult.NotSent(Reason.Failed, "rejected by daemon"), send())
         assertEquals(1, built)
+    }
+
+    // The refusal is no proof that nothing went out, and no daemon could be asked
+    @Test
+    fun rejectedTransactionNoDaemonCouldBeAskedAboutIsUnknown() {
+        delivery = Delivery.Unsettled
+        tries.add { throw SendFailedException("rejected by daemon", SignedTransfer(hash, null)) }
+
+        assertEquals(SendResult.Unknown(hash, "rejected by daemon"), send())
+        assertEquals(1, built)
+        assertEquals(emptyList<String>(), daemons)
     }
 
     @Test
