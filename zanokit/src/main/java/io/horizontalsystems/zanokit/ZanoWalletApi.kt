@@ -256,7 +256,8 @@ internal fun parseTransferResponse(raw: String?): String {
         throw parseTransferError(error.optString("message"))
     }
 
-    val hash = result?.optString("tx_hash").orEmpty()
+    // Only a text is a transaction id: optString() would make one of a number
+    val hash = (result?.opt("tx_hash") as? String)?.trim().orEmpty()
     if (hash.isEmpty()) throw BroadcastUnconfirmedException("transfer: no hash in the response")
     return hash
 }

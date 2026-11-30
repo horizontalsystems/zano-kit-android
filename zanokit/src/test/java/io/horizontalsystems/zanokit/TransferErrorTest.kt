@@ -174,6 +174,10 @@ class TransferErrorTest {
         failure(BroadcastUnconfirmedException::class.java, """{"id":0,"jsonrpc":"2.0"}""")
         failure(BroadcastUnconfirmedException::class.java, """{"result":{"tx_size":1500}}""")
         failure(BroadcastUnconfirmedException::class.java, """{"result":{"tx_hash":""}}""")
+        failure(BroadcastUnconfirmedException::class.java, """{"result":{"tx_hash":"   "}}""")
+        failure(BroadcastUnconfirmedException::class.java, """{"result":{"tx_hash":123}}""")
+        failure(BroadcastUnconfirmedException::class.java, """{"result":{"tx_hash":null}}""")
+        failure(BroadcastUnconfirmedException::class.java, """{"result":{"tx_hash":{"id":"abc123"}}}""")
         failure(BroadcastUnconfirmedException::class.java, """{"error":{"code":0,"message":""},"result":{}}""")
     }
 
