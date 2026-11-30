@@ -6,11 +6,24 @@ import timber.log.Timber
 
 class ZanoWalletApi(private val walletId: Long) {
 
+    // Read and written with nativeLock held
+    private var closed = false
+
     fun closeWallet() {
         synchronized(nativeLock) {
             ZanoNative.closeWallet(walletId)
             ZanoNative.deinit()
+            closed = true
         }
+    }
+
+    // The engine numbers its wallets from 0 again every time it is started, so the id of a
+    // wallet that was closed is the id of the next one opened, another kit's. A call on this
+    // wallet after it was closed must not reach the engine: it would act on that other wallet.
+    // The check and the call are made under the one lock closeWallet() takes, so nothing comes
+    // between them. Null when the wallet is closed.
+    private inline fun <T> onOpenWallet(call: () -> T): T? = synchronized(nativeLock) {
+        if (closed) null else call()
     }
 
     fun invoke(method: String, params: Map<String, Any>? = null): JSONObject? {
@@ -18,12 +31,12 @@ class ZanoWalletApi(private val walletId: Long) {
             put("method", method)
             params?.let { put("params", JSONObject(it)) }
         }
-        val raw = synchronized(nativeLock) { ZanoNative.invoke(walletId, request.toString()) } ?: return null
+        val raw = onOpenWallet { ZanoNative.invoke(walletId, request.toString()) } ?: return null
         return parseResult(raw)
     }
 
     fun getWalletStatus(): JSONObject? {
-        val raw = synchronized(nativeLock) { ZanoNative.getWalletStatus(walletId) } ?: return null
+        val raw = onOpenWallet { ZanoNative.getWalletStatus(walletId) } ?: return null
         return try { JSONObject(raw) } catch (_: Exception) { null }
     }
 
@@ -69,9 +82,14 @@ class ZanoWalletApi(private val walletId: Long) {
             put("method", "transfer")
             put("params", paramsObj)
         }
-        val raw = synchronized(nativeLock) { ZanoNative.invoke(walletId, request.toString()) }
-        return parseTransferResponse(raw)
+        // A closed wallet sent nothing, which a missing answer would not say
+        val answer = onOpenWallet { TransferAnswer(ZanoNative.invoke(walletId, request.toString())) }
+            ?: throw WalletClosedException()
+        return parseTransferResponse(answer.raw)
     }
+
+    // Tells an engine that gave no answer from a wallet that was not asked
+    private class TransferAnswer(val raw: String?)
 
     fun store() {
         invoke("store")
@@ -306,6 +324,9 @@ internal class NodeUnreachableException(message: String?) : ZanoException(messag
 internal class BroadcastUnconfirmedException(message: String?, transfer: SignedTransfer?) : ZanoException(message, transfer) {
     constructor(message: String?) : this(message, null)
 }
+// The kit's wallet was closed before the transfer reached the engine: nothing was sent.
+internal class WalletClosedException : ZanoException("The wallet is closed")
+
 internal class SendFailedException(message: String?, transfer: SignedTransfer?) : ZanoException(message, transfer) {
     constructor(message: String?) : this(message, null)
 }

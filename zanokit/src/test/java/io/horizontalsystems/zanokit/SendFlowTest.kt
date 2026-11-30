@@ -153,4 +153,16 @@ class SendFlowTest {
         assertEquals(SendResult.NotSent(Reason.InsufficientFunds, "not enough money"), send())
         assertEquals(emptyList<String>(), daemons)
     }
+
+    // The kit was stopped while the send looked for another daemon. Its wallet's place in the
+    // engine may be another kit's by now, so the transfer is not made there
+    @Test
+    fun walletClosedBeforeTheTransferIsBuiltAgainIsNotSent() {
+        tries.add { throw unreachable }
+        tries.add { throw WalletClosedException() }
+
+        assertEquals(SendResult.NotSent(Reason.Failed, "The wallet is closed"), send())
+        assertEquals(2, built)
+        assertEquals(emptyList<SignedTransfer>(), delivered)
+    }
 }
