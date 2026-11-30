@@ -108,6 +108,7 @@ git am ~/StudioProjects/zano-kit-android/patches/0004-Route-daemon-connections-t
 git am ~/StudioProjects/zano-kit-android/patches/0005-Name-the-daemon-call-in-a-no-connection-transfer-er.patch
 git am ~/StudioProjects/zano-kit-android/patches/0006-Hand-the-transaction-to-the-caller-when-its-broadca.patch
 git am ~/StudioProjects/zano-kit-android/patches/0007-Change-the-daemon-address-without-racing-a-request.patch
+git am ~/StudioProjects/zano-kit-android/patches/0008-Make-the-broadcast-once.patch
 
 # Build-system patch (applies to zano_native_lib itself, not the Zano submodule):
 cd ~/zano_native_lib
@@ -232,7 +233,7 @@ The kit's C wrapper (`wallet2_api_c.cpp`) needs four functions that Zano 2.2.x d
 Fixes two send-time problems observed in production (Zano 2.2.1.502 update):
 
 **`src/wallet/wallets_manager.cpp`**
-- `HTTP_PROXY_TIMEOUT` 4000 → 20000, `HTTP_PROXY_ATTEMPTS_COUNT` 1 → 3. The `plain_wallet` engine configures every daemon RPC with these values; 4s/1-attempt made the send-time decoy fetch (`getrandom_outs4.bin`) fail with `no connection to daemon` on slow mobile networks. Retries are per-RPC, before signing/broadcast — no double-send risk.
+- `HTTP_PROXY_TIMEOUT` 4000 → 20000, `HTTP_PROXY_ATTEMPTS_COUNT` 1 → 3. The `plain_wallet` engine configures every daemon RPC with these values; 4s/1-attempt made the send-time decoy fetch (`getrandom_outs4.bin`) fail with `no connection to daemon` on slow mobile networks. The retries also covered the broadcast itself (`sendrawtransaction`), which is not safe: see `0008`.
 
 **`src/wallet/wallet_rpc_server.cpp`**
 - The `not_enough_money` catch handler reports `e.to_string()` instead of `e.what()` (empty for this type), so errors include `available: X, required: Y = amount + fee` — enough to tell unsynced wallet, locked change, and fee shortfall apart remotely.
@@ -350,6 +351,28 @@ takes the wallet lock, which the sync thread holds for the whole request (two at
 here). The kit's `nativeLock` is not the cause: taking `resetConnectionUrl` out of it was tried and
 changed nothing. A daemon that refuses, errors or cannot be reached fails fast and shows no such
 wait. Closing it would need a patch that updates a wallet's connection without the wallet lock.
+
+### `0008-Make-the-broadcast-once.patch`
+
+`0002` made the engine try every daemon call three times while it gets no answer, the broadcast
+included. A broadcast that got no answer may have been taken. The second try can then be answered
+`BUSY`, `DISCONNECTED` or with a refusal of a transaction the daemon already has, and each of those
+reads as a transaction that was never sent: the kit would build the transfer again on another
+daemon and pay twice.
+
+- **`src/wallet/core_default_rpc_proxy.h`** — `call_request` takes the number of attempts; 0 keeps
+  the configured count.
+- **`src/wallet/core_default_rpc_proxy.cpp`** — `call_COMMAND_RPC_SEND_RAW_TX` makes one attempt.
+
+A broadcast without an answer now comes straight back with the transaction (`0006`), and the kit
+settles it with the same bytes on the other daemons. A `BUSY` or `DISCONNECTED` answer is then the
+answer to the only attempt, so "nothing was sent" holds. Every other call keeps its three attempts.
+
+`parseTransferError` relies on this for `DAEMON_IS_BUSY` and `Transfer attempt while daemon
+offline`. **Do not drop this patch on an engine update** without changing those two to unconfirmed.
+A refused transaction is still looked up (`TransferDelivery.lookUp`), which holds without the patch:
+the wallet's own daemon is asked whether it has it, and when it does not say, the send ends as
+`SendResult.Unknown`, not as `NotSent`.
 
 ---
 

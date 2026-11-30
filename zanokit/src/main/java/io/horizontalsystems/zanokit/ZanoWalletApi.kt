@@ -201,7 +201,9 @@ class ZanoWalletApi(private val walletId: Long) {
 private val insufficientFundsPattern = Regex("NOT_ENOUGH_MONEY|not enough money|insufficient", RegexOption.IGNORE_CASE)
 private val noConnectionPattern = Regex("no connection to daemon", RegexOption.IGNORE_CASE)
 
-// The daemon answered that it is busy, so it did not take the transaction
+// The daemon answered that it is busy, so it did not take the transaction. That holds because
+// the engine makes the broadcast once (patches/0008): after an attempt that got no answer, a
+// second one answered "busy" would say nothing about the first.
 private val daemonBusyPattern = Regex("DAEMON_IS_BUSY", RegexOption.IGNORE_CASE)
 
 // The wallet names the daemon call that got no answer (with patches/0005; an engine without it
@@ -249,9 +251,10 @@ private val unansweredTransferPattern = Regex(
     RegexOption.IGNORE_CASE,
 )
 
-// A transaction the daemon refused. The wallet tries the broadcast again when it gets no answer,
-// and a daemon that took the first try may refuse the repeat, which reads the same as a
-// transaction it never took. The engine names the transaction, so the daemons can be asked.
+// A transaction the daemon refused. A daemon that took an earlier try whose answer was lost
+// refuses the repeat, which reads the same as a transaction it never took. With patches/0008
+// the engine makes one try only; the daemons are still asked, since the engine names the
+// transaction and the question costs one call.
 private val rejectedTransferPattern = Regex(
     "rejected by daemon,\\s*status\\s*=\\s*[^,]*,\\s*tx_id\\s*=\\s*([0-9a-f]{64})",
     RegexOption.IGNORE_CASE,

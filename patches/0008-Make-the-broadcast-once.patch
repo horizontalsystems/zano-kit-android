@@ -1,0 +1,65 @@
+From d24d7f8a8cd3eb0a680e06b2d224d2d2fef431d1 Mon Sep 17 00:00:00 2001
+From: chyngyz <chyngyz.omurov@gmail.com>
+Date: Mon, 30 Nov 2026 16:04:47 +0600
+Subject: [PATCH] PATCH:0008 Make the broadcast once
+
+Every daemon call is tried up to three times while it gets no answer,
+the broadcast included. A broadcast that got no answer may have been
+taken, and the next try can then be answered busy, offline, or with a
+refusal of a transaction the daemon already has. Each of those reads as
+a transaction that was never sent, and a caller that builds the transfer
+again pays twice.
+
+call_request() takes the number of attempts, and sendrawtransaction makes
+one. An unanswered broadcast comes straight back with the transaction,
+for the caller to settle. Every other call keeps the configured count.
+---
+ src/wallet/core_default_rpc_proxy.cpp | 10 +++++++++-
+ src/wallet/core_default_rpc_proxy.h   |  5 +++--
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/src/wallet/core_default_rpc_proxy.cpp b/src/wallet/core_default_rpc_proxy.cpp
+index f304d6e9..1eef9518 100644
+--- a/src/wallet/core_default_rpc_proxy.cpp
++++ b/src/wallet/core_default_rpc_proxy.cpp
+@@ -129,7 +129,15 @@ namespace tools
+   //------------------------------------------------------------------------------------------------------------------------------
+   bool default_http_core_proxy::call_COMMAND_RPC_SEND_RAW_TX(const currency::COMMAND_RPC_SEND_RAW_TX::request& req, currency::COMMAND_RPC_SEND_RAW_TX::response& res)
+   {
+-    return invoke_http_json_remote_command2_update_is_disconnect("/sendrawtransaction", req, res);
++    // One attempt. A broadcast that got no answer may have been taken, and a repeat can be answered
++    // otherwise: busy, offline, or rejected as already known. Each of those reads as a transaction
++    // that was never sent. The caller is handed the transaction instead and settles it itself.
++    return call_request([&](){
++      LOG_PRINT_L2("[INVOKE_JSON_URL] ---> sendrawtransaction")
++      bool r = epee::net_utils::invoke_http_json_remote_command2(m_daemon_address + "/sendrawtransaction", req, res, m_http_client, m_connection_timeout);
++      LOG_PRINT_L2("[INVOKE_JSON_URL] <--- sendrawtransaction")
++      return r;
++    }, 1);
+   }
+   //------------------------------------------------------------------------------------------------------------------------------
+   bool default_http_core_proxy::call_COMMAND_RPC_FORCE_RELAY_RAW_TXS(const currency::COMMAND_RPC_FORCE_RELAY_RAW_TXS::request& req, currency::COMMAND_RPC_FORCE_RELAY_RAW_TXS::response& res)
+diff --git a/src/wallet/core_default_rpc_proxy.h b/src/wallet/core_default_rpc_proxy.h
+index 12131f8d..0420d51e 100644
+--- a/src/wallet/core_default_rpc_proxy.h
++++ b/src/wallet/core_default_rpc_proxy.h
+@@ -78,13 +78,14 @@ namespace tools
+ 
+ 
+ 
++    // attempts: how many times the request is made while it gets no answer; 0 for the configured count
+     template <class t_method>
+-    bool call_request(t_method request)
++    bool call_request(t_method request, size_t attempts = 0)
+     {
+       CRITICAL_REGION_LOCAL(m_lock);
+ 
+       bool ret = false;
+-      for(size_t i = m_attempts_count; i && !ret; --i)
++      for(size_t i = attempts ? attempts : m_attempts_count; i && !ret; --i)
+       {
+         // before every attempt, so the ones left after a change go to the new daemon
+         apply_pending_connection_addr();
+-- 
+2.50.1 (Apple Git-155)
+
