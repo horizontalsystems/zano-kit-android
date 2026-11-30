@@ -100,7 +100,7 @@ fun SendScreen(vm: MainViewModel) {
                 vm.send(toAddress, amount, memo)
             },
             modifier = Modifier.fillMaxWidth(),
-            enabled = toAddress.isNotBlank() && amount.isNotBlank(),
+            enabled = toAddress.isNotBlank() && amount.isNotBlank() && sendUnknown == null,
         ) {
             Text("Send")
         }
@@ -119,11 +119,15 @@ fun SendScreen(vm: MainViewModel) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("May have been sent", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onTertiaryContainer)
                     Text(
-                        "No daemon confirmed it. Check the history before sending again.",
+                        "No daemon confirmed it. It may still be relayed later, so not seeing it in the history " +
+                            "does not show that it failed. Sending is off: the same transfer sent again can pay twice.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                     )
                     Text("tx: $txHash", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onTertiaryContainer)
+                    Button(onClick = { vm.unknownSendAccepted() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("I accept it may pay twice")
+                    }
                 }
             }
         }

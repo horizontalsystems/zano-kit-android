@@ -35,7 +35,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _sendError = MutableStateFlow<String?>(null)
     val sendError: StateFlow<String?> = _sendError
 
-    // A send no daemon confirmed: it may be in the network, so it is not shown as a failure
+    // A send no daemon confirmed: it may be in the network, so it is not shown as a failure.
+    // Nothing more is sent until the user accepts that sending again can pay twice
     private val _sendUnknown = MutableStateFlow<String?>(null)
     val sendUnknown: StateFlow<String?> = _sendUnknown
 
@@ -52,7 +53,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** The user accepts that the unresolved send may still go out, and sends again anyway. */
+    fun unknownSendAccepted() {
+        _sendUnknown.value = null
+    }
+
     fun send(toAddress: String, amountStr: String, memo: String) {
+        if (_sendUnknown.value != null) return
         viewModelScope.launch {
             clearSendState()
             try {
@@ -75,10 +82,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // An unresolved send stays: only [unknownSendAccepted] ends it
     fun clearSendState() {
         _sendResult.value = null
         _sendError.value = null
-        _sendUnknown.value = null
     }
 
     override fun onCleared() {
