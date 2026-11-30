@@ -50,6 +50,8 @@ class ZanoCore(
     val daemonAddressFlow: StateFlow<String> = _daemonAddressFlow
     val daemonAddress: String get() = _daemonAddressFlow.value
 
+    // Written under the kit's monitor, together with the daemon changes it gates
+    @Volatile
     private var nativeWalletId: Long = -1
 
     // What the engine was given at the last start; the kit's own daemon calls go the same way
@@ -109,7 +111,8 @@ class ZanoCore(
     private fun doStart() {
         if (!scope.isActive) scope = createScope()  // restarted after stop()
 
-        val (host, port) = ZanoWalletApi.parseAddress(daemonAddress)
+        val openedOn = daemonAddress
+        val (host, port) = ZanoWalletApi.parseAddress(openedOn)
         val workingDir = walletDir()
         File(workingDir).mkdirs()
 
@@ -151,17 +154,18 @@ class ZanoCore(
 
         val resultObj = parsed.optJSONObject("result")
             ?: throw ZanoException("No result in open/restore response: $openResult")
-        nativeWalletId = resultObj.optLong("wallet_id", -1)
-        if (nativeWalletId < 0) throw ZanoException("Invalid wallet_id: $openResult")
+        val walletId = resultObj.optLong("wallet_id", -1)
+        if (walletId < 0) throw ZanoException("Invalid wallet_id: $openResult")
 
-        api = ZanoWalletApi(nativeWalletId)
+        api = ZanoWalletApi(walletId)
+        walletOpened(walletId, openedOn)
 
         // BIP39: detect creation-timestamp drift against persisted value.
         if (wallet is ZanoWallet.Bip39) {
             val stored = storage.getCreationTimestamp()
             if (walletExisted && stored != null && stored != wallet.creationTimestamp) {
+                walletClosing()
                 api.closeWallet()
-                nativeWalletId = -1
                 throw RestoreHeightDontMatchException()
             }
             if (stored == null || stored != wallet.creationTimestamp) {
@@ -239,10 +243,9 @@ class ZanoCore(
         // Cancel before closing so polls/refreshes stop issuing native calls;
         // one already executing finishes first under the ZanoWalletApi lock.
         scope.cancel()
-        if (nativeWalletId >= 0) {
+        if (walletClosing() >= 0) {
             runCatching { api.store() }
             api.closeWallet()
-            nativeWalletId = -1
         }
     }
 
@@ -453,17 +456,34 @@ class ZanoCore(
 
     /**
      * Moves the wallet to another daemon without closing it: the engine drops its connection and
-     * goes on syncing from the new one. Before start() it only sets where the wallet will start.
+     * goes on syncing from the new one. While the wallet is not open it only sets where the
+     * wallet will start.
+     *
+     * The engine is one for the whole process, so it is touched only while this kit has its
+     * wallet open in it: a kit that was stopped must not move the daemon of the kit that has
+     * the engine now.
      */
     @Synchronized
     fun setDaemonAddress(address: String) {
         if (address == daemonAddress) return
-        if (::api.isInitialized) {
+        if (nativeWalletId >= 0) {
             ZanoWalletApi.resetConnectionUrl(address)
         }
         _daemonAddressFlow.value = address
         refresh()
     }
+
+    // The wallet is open in the engine from here on. A daemon change made while it was being
+    // opened only reached the address, so the engine is told now.
+    @Synchronized
+    private fun walletOpened(id: Long, openedOn: String) {
+        nativeWalletId = id
+        if (daemonAddress != openedOn) ZanoWalletApi.resetConnectionUrl(daemonAddress)
+    }
+
+    // From here on the engine is no longer this kit's to change. Gives the id the wallet had.
+    @Synchronized
+    private fun walletClosing(): Long = nativeWalletId.also { nativeWalletId = -1 }
 
     /** Submits a transfer and caches the sent info for tx enrichment on next poll. */
     suspend fun send(toAddress: String, assetId: String, amount: Long, fee: Long, memo: String?): SendResult {
