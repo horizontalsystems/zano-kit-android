@@ -234,14 +234,22 @@ internal fun parseTransferResponse(raw: String?): String {
 
     val error = json.optJSONObject("error")
     val result = json.optJSONObject("result")
-    // The engine's own errors carry a text code, which reads as 0, and come without a result
-    if (error != null && (error.optInt("code", 0) != 0 || result == null)) {
+    if (error != null && error.saysTheTransferFailed(hasResult = result != null)) {
         throw parseTransferError(error.optString("message"))
     }
 
     val hash = result?.optString("tx_hash").orEmpty()
     if (hash.isEmpty()) throw BroadcastUnconfirmedException("transfer: no hash in the response")
     return hash
+}
+
+// An error object comes with every answer, and one with code 0 and no text says nothing. It
+// says the transfer failed when it carries a code, which the engine's own errors give as text,
+// or, in an answer without a result, a text.
+private fun JSONObject.saysTheTransferFailed(hasResult: Boolean): Boolean {
+    val code = optString("code")
+    val hasCode = code.isNotEmpty() && code != "0"
+    return hasCode || (!hasResult && optString("message").isNotBlank())
 }
 
 // With patches/0006 the engine adds the transaction to the error of a broadcast that got no

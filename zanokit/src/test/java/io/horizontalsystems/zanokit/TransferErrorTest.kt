@@ -176,4 +176,27 @@ class TransferErrorTest {
         failure(BroadcastUnconfirmedException::class.java, """{"result":{"tx_hash":""}}""")
         failure(BroadcastUnconfirmedException::class.java, """{"error":{"code":0,"message":""},"result":{}}""")
     }
+
+    // Code 0 is no error, and without a text or a result the answer does not say what became of
+    // the transfer
+    @Test
+    fun emptyErrorWithoutAResultIsUnconfirmed() {
+        failure(BroadcastUnconfirmedException::class.java, """{"error":{"code":0,"message":""}}""")
+        failure(BroadcastUnconfirmedException::class.java, """{"error":{"code":0,"message":"  "},"id":0,"jsonrpc":"2.0"}""")
+        failure(BroadcastUnconfirmedException::class.java, """{"error":{}}""")
+    }
+
+    // A text with no code and no result is still the engine saying why
+    @Test
+    fun errorWithOnlyATextIsThatError() {
+        failure(InsufficientFundsException::class.java, """{"error":{"code":0,"message":"not enough money"}}""")
+        failure(SendFailedException::class.java, """{"error":{"message":"wallet is busy"}}""")
+    }
+
+    // A code alone says it failed, with or without a result next to it
+    @Test
+    fun errorWithACodeAndNoTextIsAFailedSend() {
+        failure(SendFailedException::class.java, """{"error":{"code":-4,"message":""},"result":{}}""")
+        failure(SendFailedException::class.java, """{"error":{"code":"INTERNAL_ERROR"}}""")
+    }
 }
