@@ -20,6 +20,7 @@ fun SendScreen(vm: MainViewModel) {
     val assets by vm.assetsFlow.collectAsState()
     val sendResult by vm.sendResult.collectAsState()
     val sendError by vm.sendError.collectAsState()
+    val sendUnknown by vm.sendUnknown.collectAsState()
 
     var toAddress by remember { mutableStateOf("") }
     var amount by remember { mutableStateOf("") }
@@ -109,6 +110,20 @@ fun SendScreen(vm: MainViewModel) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("Sent!", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
                     Text("tx: $txHash", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                }
+            }
+        }
+
+        sendUnknown?.let { txHash ->
+            Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text("May have been sent", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onTertiaryContainer)
+                    Text(
+                        "No daemon confirmed it. Check the history before sending again.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                    Text("tx: $txHash", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onTertiaryContainer)
                 }
             }
         }

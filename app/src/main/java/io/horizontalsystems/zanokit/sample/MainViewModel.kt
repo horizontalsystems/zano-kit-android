@@ -35,6 +35,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _sendError = MutableStateFlow<String?>(null)
     val sendError: StateFlow<String?> = _sendError
 
+    // A send no daemon confirmed: it may be in the network, so it is not shown as a failure
+    private val _sendUnknown = MutableStateFlow<String?>(null)
+    val sendUnknown: StateFlow<String?> = _sendUnknown
+
     init {
         val address = ZanoKit.address(ZanoWallet.Bip39(WalletConfig.SEED, WalletConfig.PASSPHRASE, 0))
         Timber.e("++++++++++++ Address: $address")
@@ -50,17 +54,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun send(toAddress: String, amountStr: String, memo: String) {
         viewModelScope.launch {
-            _sendResult.value = null
-            _sendError.value = null
+            clearSendState()
             try {
                 val amount = amountStr.toLongOrNull()
                     ?: run { _sendError.value = "Invalid amount"; return@launch }
-                val txHash = kit.send(
+                val result = kit.send(
                     toAddress = toAddress,
                     amount = SendAmount.Value(amount),
                     memo = memo.takeIf { it.isNotBlank() },
                 )
-                _sendResult.value = txHash
+                when (result) {
+                    is SendResult.Sent -> _sendResult.value = result.transactionHash
+                    is SendResult.NotSent -> _sendError.value = result.message ?: "Not sent: ${result.reason}"
+                    is SendResult.Unknown -> _sendUnknown.value = result.transactionHash ?: "no transaction id"
+                }
             } catch (e: Exception) {
                 _sendError.value = e.message ?: "Send failed"
                 Timber.e(e, "Send failed")
@@ -71,6 +78,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun clearSendState() {
         _sendResult.value = null
         _sendError.value = null
+        _sendUnknown.value = null
     }
 
     override fun onCleared() {
