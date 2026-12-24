@@ -46,6 +46,13 @@ object KitManager {
         }
     }
 
+    /** Takes the engine when no kit has it, and jumps no kit that waits for it. */
+    fun tryRun(id: String): Boolean = lock.withLock {
+        if (runningKitId != null) return false
+        runningKitId = id
+        true
+    }
+
     fun removeRunning(kitId: String) = lock.withLock {
         if (runningKitId == kitId) {
             runningKitId = null

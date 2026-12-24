@@ -32,6 +32,12 @@ class ZanoCore(
     private val pinnedAssetIds: List<String> = emptyList(),
     // Other daemons a transfer may be handed to when this one does not answer its broadcast
     private val fallbackDaemonAddresses: () -> List<String> = { emptyList() },
+    // What the wallet file, which holds the keys, is encrypted with. The app makes it up and
+    // keeps it; the kit only passes it on
+    private val walletPassword: String = "",
+    // The password a wallet made by an earlier version has. Such a wallet is given
+    // [walletPassword] the first time it is opened. Null when there is no such wallet
+    private val legacyWalletPassword: String? = null,
 ) {
     // Recreated on every start so the kit can be stopped and started again.
     // The handler keeps uncaught exceptions in background polls from crashing
@@ -49,6 +55,11 @@ class ZanoCore(
     /** The daemon the wallet syncs from. The kit changes it itself when a send needs another one. */
     val daemonAddressFlow: StateFlow<String> = _daemonAddressFlow
     val daemonAddress: String get() = _daemonAddressFlow.value
+
+    private val _openedWithPasswordFlow = MutableStateFlow(false)
+
+    /** True once the wallet has opened with the password given to the kit. */
+    val openedWithPasswordFlow: StateFlow<Boolean> = _openedWithPasswordFlow
 
     // Written under the kit's monitor, together with the daemon changes it gates
     @Volatile
@@ -124,42 +135,53 @@ class ZanoCore(
         socksProxy = proxy
         ZanoWalletApi.init(host, port, workingDir, 0)
 
-        // restore_from_derivations prepends workingDir/wallets/ internally, so BIP39 wallets
-        // live at workingDir/wallets/wallet while legacy wallets live at workingDir/wallet.
-        val walletExisted: Boolean
-        val openResult: String? = when (wallet) {
-            is ZanoWallet.Bip39 -> {
-                val path = "$workingDir/wallets/wallet"
-                walletExisted = ZanoWalletApi.isWalletExist(path)
-                if (walletExisted) ZanoWalletApi.openWallet("wallet", "")
-                else restoreFromBip39(wallet)
-            }
-
-            is ZanoWallet.Legacy -> {
-                val path = "$workingDir/wallet"
-                walletExisted = ZanoWalletApi.isWalletExist(path)
-                if (walletExisted) ZanoWalletApi.openWallet(path, "")
-                else ZanoWalletApi.restoreWallet(wallet.seed, path, "", wallet.seedPassword)
-            }
+        val (resultObj, walletExisted) = try {
+            openOrRestore(workingDir)
+        } catch (e: Exception) {
+            // The engine is one for the whole process and does not move to another directory
+            // while it is initialised. Left on this one, it would have the next wallet that
+            // is started open this wallet's file
+            ZanoWalletApi.deinit()
+            throw e
         }
-
-        openResult ?: throw ZanoException("Failed to open/restore wallet")
-
-        // Check for error in response (e.g. WRONG_SEED)
-        val parsed = JSONObject(openResult)
-        val errorCode = parsed.optJSONObject("error")?.optString("code")
-        if (!errorCode.isNullOrEmpty() && errorCode != "0") {
-            throw ZanoException(errorCode)
-        }
-
-        val resultObj = parsed.optJSONObject("result")
-            ?: throw ZanoException("No result in open/restore response: $openResult")
-        val walletId = resultObj.optLong("wallet_id", -1)
-        if (walletId < 0) throw ZanoException("Invalid wallet_id: $openResult")
+        val walletId = resultObj.getLong("wallet_id")
+        _openedWithPasswordFlow.value = walletPassword.isNotEmpty()
 
         api = ZanoWalletApi(walletId)
         walletOpened(walletId, openedOn)
+        finishStart(resultObj, walletExisted)
+    }
 
+    // The wallet's own file, open in the engine, and whether it was there before
+    private fun openOrRestore(workingDir: String): Pair<JSONObject, Boolean> {
+        // restore_from_derivations prepends workingDir/wallets/ internally, so BIP39 wallets
+        // live at workingDir/wallets/wallet while legacy wallets live at workingDir/wallet.
+        val walletFile: File
+        val open: (String) -> String?
+        val restore: () -> String?
+        when (wallet) {
+            is ZanoWallet.Bip39 -> {
+                walletFile = File("$workingDir/wallets/wallet")
+                open = { password -> ZanoWalletApi.openWallet("wallet", password) }
+                restore = { restoreFromBip39(wallet) }
+            }
+
+            is ZanoWallet.Legacy -> {
+                walletFile = File("$workingDir/wallet")
+                open = { password -> ZanoWalletApi.openWallet(walletFile.path, password) }
+                restore = { ZanoWalletApi.restoreWallet(wallet.seed, walletFile.path, walletPassword, wallet.seedPassword) }
+            }
+        }
+        val walletExisted = ZanoWalletApi.isWalletExist(walletFile.path)
+        val openResult = if (walletExisted) {
+            WalletFileOpening(walletFile, open).open(walletPassword, legacyWalletPassword)
+        } else {
+            restore()
+        }
+        return WalletFileOpening.openedWallet(openResult) to walletExisted
+    }
+
+    private fun finishStart(resultObj: JSONObject, walletExisted: Boolean) {
         // BIP39: detect creation-timestamp drift against persisted value.
         if (wallet is ZanoWallet.Bip39) {
             val stored = storage.getCreationTimestamp()
@@ -519,7 +541,7 @@ class ZanoCore(
     private fun restoreFromBip39(wallet: ZanoWallet.Bip39): String? {
         val secretDerivation = deriveZanoSecretKey(wallet.mnemonic, wallet.passphrase)
         val params = JSONObject().apply {
-            put("pass", "")
+            put("pass", walletPassword)
             put("path", "wallet")  // relative — native prepends workingDir/wallets/ internally
             put("secret_derivation", secretDerivation)
             put("is_auditable", false)

@@ -50,6 +50,13 @@ android {
         }
     }
 
+    // Only the instrumented tests' APK packs the dependencies, two of which carry this file
+    packagingOptions {
+        resources {
+            excludes += ['META-INF/versions/9/OSGI-INF/MANIFEST.MF']
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11

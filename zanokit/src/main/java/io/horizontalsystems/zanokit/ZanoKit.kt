@@ -1,11 +1,13 @@
 package io.horizontalsystems.zanokit
 
 import android.content.Context
+import android.util.Log
 import io.horizontalsystems.zanokit.storage.ZanoDatabase
 import io.horizontalsystems.zanokit.storage.ZanoStorage
 import io.horizontalsystems.zanokit.util.RestoreHeight
 import io.horizontalsystems.zanokit.util.deriveZanoSecretKey
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
@@ -14,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Date
 import java.util.UUID
@@ -42,6 +45,33 @@ class ZanoKit private constructor(
             "24819c4b65786c3ac424e05d9ef4ab212de6222cc73bc5c4b012df5a3107eea4", // DAIX Wrapped Dai
         )
 
+        /**
+         * @param walletPassword what the wallet file, which holds the keys, is encrypted with:
+         * made up and kept by the app, and the same on every start. Not empty.
+         * @param legacyWalletPassword the password of a wallet an earlier version made, which
+         * was the empty one. The wallet is given [walletPassword] the first time it is opened,
+         * and [ZanoKit.openedWithPasswordFlow] tells when that is done. Null when the wallet
+         * has been opened with [walletPassword] before.
+         */
+        fun getInstance(
+            context: Context,
+            wallet: ZanoWallet,
+            walletId: String,
+            walletPassword: String,
+            daemonAddress: String,
+            networkType: NetworkType = NetworkType.MainNet,
+            pinnedAssetIds: List<String>? = null,
+            legacyWalletPassword: String? = null,
+            fallbackDaemonAddresses: () -> List<String> = { emptyList() },
+        ): ZanoKit {
+            require(walletPassword.isNotEmpty()) { "The wallet password is empty" }
+            return newInstance(
+                context, wallet, walletId, daemonAddress, networkType, pinnedAssetIds, fallbackDaemonAddresses,
+                walletPassword, legacyWalletPassword,
+            )
+        }
+
+        @Deprecated("Leaves the wallet's keys in a file anyone can open. Give a wallet password.")
         fun getInstance(
             context: Context,
             wallet: ZanoWallet,
@@ -50,6 +80,19 @@ class ZanoKit private constructor(
             networkType: NetworkType = NetworkType.MainNet,
             pinnedAssetIds: List<String>? = null,
             fallbackDaemonAddresses: () -> List<String> = { emptyList() },
+        ): ZanoKit =
+            newInstance(context, wallet, walletId, daemonAddress, networkType, pinnedAssetIds, fallbackDaemonAddresses, "", null)
+
+        private fun newInstance(
+            context: Context,
+            wallet: ZanoWallet,
+            walletId: String,
+            daemonAddress: String,
+            networkType: NetworkType,
+            pinnedAssetIds: List<String>?,
+            fallbackDaemonAddresses: () -> List<String>,
+            walletPassword: String,
+            legacyWalletPassword: String?,
         ): ZanoKit {
             val db = ZanoDatabase.build(context, "Zano-${networkType.name}-${walletId}")
             val storage = ZanoStorage(db)
@@ -58,8 +101,49 @@ class ZanoKit private constructor(
             val pinned = pinnedAssetIds
                 ?: if (networkType == NetworkType.MainNet) GLOBAL_WHITELIST_ASSET_IDS else emptyList()
 
-            val core = ZanoCore(context, wallet, walletId, daemonAddress, networkType, storage, pinned, fallbackDaemonAddresses)
+            val core = ZanoCore(
+                context, wallet, walletId, daemonAddress, networkType, storage, pinned, fallbackDaemonAddresses,
+                walletPassword, legacyWalletPassword,
+            )
             return ZanoKit(core, storage, UUID.randomUUID().toString())
+        }
+
+        /** The ids of the wallets that have files on this device, running or not. */
+        fun walletIds(context: Context): List<String> =
+            File(context.filesDir, "ZanoKit").listFiles { file -> file.isDirectory }.orEmpty().map { it.name }
+
+        /**
+         * Gives the files of a wallet that is not running their password, as a start of its
+         * kit would: see [getInstance]. For the wallets the app does not open.
+         *
+         * @return true when each of the wallet's files opens with [walletPassword] now. A
+         * failure is false as well, and leaves the file as it was. False
+         * also when a kit is running: the engine is one for the whole process, and cannot
+         * open another wallet beside the kit's.
+         */
+        suspend fun setWalletPassword(
+            context: Context,
+            walletId: String,
+            walletPassword: String,
+            legacyWalletPassword: String?,
+        ): Boolean {
+            require(walletPassword.isNotEmpty()) { "The wallet password is empty" }
+            val id = UUID.randomUUID().toString()
+            if (!KitManager.tryRun(id)) return false
+            try {
+                return KitManager.lifecycleMutex.withLock {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            WalletFileOpening.setPassword(File(context.filesDir, "ZanoKit/$walletId"), walletPassword, legacyWalletPassword)
+                        } catch (e: Exception) {
+                            Log.e("ZanoKit", "the wallet files were not given their password", e)
+                            false
+                        }
+                    }
+                }
+            } finally {
+                KitManager.removeRunning(id)
+            }
         }
 
         private val nodePinger by lazy { NodePinger() }
@@ -104,6 +188,13 @@ class ZanoKit private constructor(
     val transactionsFlow: StateFlow<List<TransactionInfo>> get() = core.transactionsFlow
 
     val receiveAddress: String get() = core.receiveAddress
+
+    /**
+     * True once the wallet has opened with the password given to the kit, a wallet made by an
+     * earlier version after it was given that password. From then on no legacy password is
+     * needed for it.
+     */
+    val openedWithPasswordFlow: StateFlow<Boolean> get() = core.openedWithPasswordFlow
 
     val lastBlockHeight: Long?
         get() = core.lastBlockHeight ?: storage.getBlockHeights()?.walletHeight?.takeIf { it > 0 }
@@ -176,7 +267,9 @@ class ZanoKit private constructor(
             } catch (_: RestoreHeightDontMatchException) {
                 recreateWalletAndStart()
             } catch (e: ZanoException) {
-                if (e.message in listOf("INVALID_FILE", "FAILED_TO_LOAD_FILE")) {
+                // WRONG_PASSWORD: no password the kit was given opens the file, so nothing in
+                // it can be read any more
+                if (e.message in WalletFileOpening.UNREADABLE) {
                     recreateWalletAndStart()
                 } else {
                     throw e

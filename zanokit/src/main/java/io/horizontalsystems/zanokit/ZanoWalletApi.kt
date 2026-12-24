@@ -114,6 +114,11 @@ class ZanoWalletApi(private val walletId: Long) {
             synchronized(nativeLock) { ZanoNative.init2(host, port, workingDir, logLevel) }
         }
 
+        /** Lets go of the engine, so that it can be initialised on another directory. */
+        internal fun deinit() {
+            synchronized(nativeLock) { ZanoNative.deinit() }
+        }
+
         // An empty host connects directly
         fun setSocksProxy(host: String, port: Int) {
             // The port is narrowed to uint16_t natively, so out-of-range values would wrap
@@ -128,6 +133,22 @@ class ZanoWalletApi(private val walletId: Long) {
 
         fun restoreWallet(seed: String, path: String, password: String, seedPassword: String): String? =
             synchronized(nativeLock) { ZanoNative.restoreWallet(seed, path, password, seedPassword) }
+
+        /**
+         * Gives an open wallet another password. The engine only notes it: the file is written
+         * with it when the wallet is closed. A store asked for before that is refused as BUSY
+         * for as long as the wallet's first refresh runs.
+         */
+        internal fun resetWalletPassword(walletId: Long, password: String): Boolean =
+            synchronized(nativeLock) { ZanoNative.resetWalletPassword(walletId, password) }?.trim() == "OK"
+
+        /**
+         * Closes a wallet, which writes its file, and leaves the engine running for another
+         * one to be opened in it.
+         */
+        internal fun closeWallet(walletId: Long) {
+            synchronized(nativeLock) { ZanoNative.closeWallet(walletId) }
+        }
 
         /**
          * Points the engine at another daemon. Open wallets stay open and go on from the
