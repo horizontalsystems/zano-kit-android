@@ -360,6 +360,31 @@ const char* ZANO_generateAddressFromDerivation(const char* secret_derivation_hex
 }
 
 
+static const char* to_c_string(const std::string& str) {
+    const std::string::size_type size = str.size();
+    char *buffer = new char[size + 1];
+    memcpy(buffer, str.c_str(), size + 1);
+    return buffer;
+}
+
+const char* ZANO_getTrackingSeedFromDerivation(const char* secret_derivation_hex, bool is_auditable, uint64_t creation_timestamp) {
+    DEBUG_START()
+    return to_c_string(plain_wallet::get_tracking_seed_from_derivation(std::string(secret_derivation_hex ? secret_derivation_hex : ""), is_auditable, creation_timestamp));
+    DEBUG_END()
+}
+
+const char* ZANO_signTransfer(const char* secret_derivation_hex, bool is_auditable, const char* tx_unsigned_hex) {
+    DEBUG_START()
+    return to_c_string(plain_wallet::sign_transfer(std::string(secret_derivation_hex ? secret_derivation_hex : ""), is_auditable, std::string(tx_unsigned_hex ? tx_unsigned_hex : "")));
+    DEBUG_END()
+}
+
+const char* ZANO_restoreKeyImages(const char* secret_derivation_hex, bool is_auditable, const char* watch_only_wallet_path, const char* password) {
+    DEBUG_START()
+    return to_c_string(plain_wallet::restore_key_images(std::string(secret_derivation_hex ? secret_derivation_hex : ""), is_auditable, std::string(watch_only_wallet_path ? watch_only_wallet_path : ""), std::string(password ? password : "")));
+    DEBUG_END()
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -201,6 +201,73 @@ Java_io_horizontalsystems_zanokit_ZanoNative_generateAddressFromDerivation(
 #endif
 }
 
+// The secret derivation comes as bytes, which the caller can wipe, and is turned into the
+// text the engine takes here. The copy made here is wiped before it is freed; the engine
+// wipes its own.
+namespace {
+struct SecretHex {
+    std::string hex;
+
+    SecretHex(JNIEnv *env, jbyteArray jSecret) {
+        static const char digits[] = "0123456789abcdef";
+        if (!jSecret) return;
+        jsize length = env->GetArrayLength(jSecret);
+        jbyte *bytes = env->GetByteArrayElements(jSecret, nullptr);
+        if (!bytes) return;
+        hex.reserve(static_cast<size_t>(length) * 2);
+        for (jsize i = 0; i < length; ++i) {
+            auto b = static_cast<unsigned char>(bytes[i]);
+            hex.push_back(digits[b >> 4]);
+            hex.push_back(digits[b & 0x0f]);
+        }
+        // JNI_ABORT: nothing to copy back; a copy the VM made is freed
+        env->ReleaseByteArrayElements(jSecret, bytes, JNI_ABORT);
+    }
+
+    ~SecretHex() {
+        volatile char *p = hex.empty() ? nullptr : &hex[0];
+        for (size_t i = 0; i < hex.size(); ++i) p[i] = 0;
+    }
+};
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_horizontalsystems_zanokit_ZanoNative_getTrackingSeed(
+        JNIEnv *env, jobject, jbyteArray jSecret, jboolean isAuditable, jlong creationTimestamp) {
+#ifdef ZANO_LIBS_AVAILABLE
+    SecretHex secret(env, jSecret);
+    return result_to_jstring(env, ZANO_getTrackingSeedFromDerivation(
+            secret.hex.c_str(), (bool) isAuditable, static_cast<uint64_t>(creationTimestamp)));
+#else
+    return env->NewStringUTF("ERROR:ZANO_libs_not_linked");
+#endif
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_horizontalsystems_zanokit_ZanoNative_signTransfer(
+        JNIEnv *env, jobject, jbyteArray jSecret, jboolean isAuditable, jstring jUnsignedHex) {
+#ifdef ZANO_LIBS_AVAILABLE
+    SecretHex secret(env, jSecret);
+    return result_to_jstring(env, ZANO_signTransfer(
+            secret.hex.c_str(), (bool) isAuditable, jstring_to_string(env, jUnsignedHex).c_str()));
+#else
+    return env->NewStringUTF("ERROR:ZANO_libs_not_linked");
+#endif
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_horizontalsystems_zanokit_ZanoNative_restoreKeyImages(
+        JNIEnv *env, jobject, jbyteArray jSecret, jboolean isAuditable, jstring jPath, jstring jPassword) {
+#ifdef ZANO_LIBS_AVAILABLE
+    SecretHex secret(env, jSecret);
+    return result_to_jstring(env, ZANO_restoreKeyImages(
+            secret.hex.c_str(), (bool) isAuditable,
+            jstring_to_string(env, jPath).c_str(), jstring_to_string(env, jPassword).c_str()));
+#else
+    return env->NewStringUTF("ERROR:ZANO_libs_not_linked");
+#endif
+}
+
 JNIEXPORT jstring JNICALL
 Java_io_horizontalsystems_zanokit_ZanoNative_getAddressInfo(JNIEnv *env, jobject, jstring jAddress) {
 #ifdef ZANO_LIBS_AVAILABLE

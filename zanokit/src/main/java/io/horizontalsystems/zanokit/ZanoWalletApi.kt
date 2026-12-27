@@ -65,7 +65,23 @@ class ZanoWalletApi(private val walletId: Long) {
         fee: Long,
         mixin: Int = 10,
         comment: String?,
-    ): String {
+    ): String = parseTransferResponse(transferAnswer(toAddress, assetId, amount, fee, mixin, comment))
+
+    /**
+     * Builds a transfer on a watch-only wallet, which cannot sign it: gives it unsigned, as
+     * hex, for [signTransfer]. The wallet sets the outputs it picked aside until the transfer
+     * is submitted or [clearColdSigReservation] lets them go. Nothing is sent.
+     */
+    fun transferUnsigned(
+        toAddress: String,
+        assetId: String,
+        amount: Long,
+        fee: Long,
+        mixin: Int = 10,
+        comment: String?,
+    ): String = parseUnsignedTransferResponse(transferAnswer(toAddress, assetId, amount, fee, mixin, comment))
+
+    private fun transferAnswer(toAddress: String, assetId: String, amount: Long, fee: Long, mixin: Int, comment: String?): String? {
         val destination = JSONObject().apply {
             put("address", toAddress)
             put("amount", amount)
@@ -78,14 +94,31 @@ class ZanoWalletApi(private val walletId: Long) {
             put("mixin", mixin)
             if (!comment.isNullOrEmpty()) put("comment", comment)
         }
+        return transferCall("transfer", paramsObj)
+    }
+
+    /**
+     * Hands a transfer [signTransfer] signed to the daemon, on the watch-only wallet that built
+     * it. Returns its hash. The same signed transfer can be submitted again after a daemon
+     * that did not answer: it is one transaction however often it is handed over.
+     */
+    fun submitTransfer(txSignedHex: String): String =
+        parseTransferResponse(transferCall("submit_transfer", JSONObject().apply { put("tx_signed_hex", txSignedHex) }))
+
+    /** Lets go of the outputs a watch-only wallet set aside for transfers it built unsigned. */
+    fun clearColdSigReservation() {
+        invoke("clear_utxo_cold_sig_reservation")
+    }
+
+    private fun transferCall(method: String, params: JSONObject): String? {
         val request = JSONObject().apply {
-            put("method", "transfer")
-            put("params", paramsObj)
+            put("method", method)
+            put("params", params)
         }
         // A closed wallet sent nothing, which a missing answer would not say
         val answer = onOpenWallet { TransferAnswer(ZanoNative.invoke(walletId, request.toString())) }
             ?: throw WalletClosedException()
-        return parseTransferResponse(answer.raw)
+        return answer.raw
     }
 
     // Tells an engine that gave no answer from a wallet that was not asked
@@ -170,6 +203,38 @@ class ZanoWalletApi(private val walletId: Long) {
 
         fun getTimestampFromWord(word: String): Long = ZanoNative.getTimestampFromWord(word)
 
+        // The three below hold the spend key for the length of the call, in a wallet the engine
+        // makes in memory: it has no file and is in no list of open wallets. They are not
+        // under nativeLock for the engine's sake, which they do not touch, but restoreKeyImages
+        // rewrites a wallet file and must not meet an open of it.
+
+        /** The tracking seed of the wallet [secretDerivation] gives: its address and view key. */
+        internal fun trackingSeed(secretDerivation: ByteArray, creationTimestamp: Long): String =
+            spendKeyCall("tracking seed") { ZanoNative.getTrackingSeed(secretDerivation, false, creationTimestamp) }
+
+        /** Signs what [transferUnsigned] built. Gives the signed transfer for [submitTransfer]. */
+        internal fun signTransfer(secretDerivation: ByteArray, txUnsignedHex: String): String =
+            spendKeyCall("sign") { ZanoNative.signTransfer(secretDerivation, false, txUnsignedHex) }
+
+        /**
+         * Writes the key images of the outputs a watch-only wallet file has seen into it. The
+         * wallet must be closed. Its history is cleared: it syncs again from its start.
+         */
+        internal fun restoreKeyImages(secretDerivation: ByteArray, walletPath: String, password: String) {
+            synchronized(nativeLock) {
+                spendKeyCall("key images") { ZanoNative.restoreKeyImages(secretDerivation, false, walletPath, password) }
+            }
+        }
+
+        private inline fun spendKeyCall(what: String, call: () -> String?): String {
+            val answer = call().orEmpty()
+            if (answer.isEmpty()) throw ZanoException("$what: no answer")
+            if (answer.startsWith(SPEND_KEY_CALL_ERROR)) throw ZanoException("$what: ${answer.removePrefix(SPEND_KEY_CALL_ERROR).trim()}")
+            return answer
+        }
+
+        private const val SPEND_KEY_CALL_ERROR = "ERROR:"
+
         // Keeps schema in host so C++ lib enables SSL.
         // "https://node:443" → ("https://node", "443")
         // "http://node:8081" → ("http://node", "8081")
@@ -251,6 +316,8 @@ private val daemonBusyPattern = Regex("DAEMON_IS_BUSY", RegexOption.IGNORE_CASE)
 // hands it the transaction.
 private val readCallUnansweredPattern = Regex(
     "no connection to daemon,\\s*request\\s*=\\s*(?:getrandom_outs\\d*\\.bin|get_o_indexes\\.bin|getblocks\\.bin|" +
+        // the question a watch-only wallet asks before it broadcasts a signed transfer
+        "call_COMMAND_RPC_COMMAND_RPC_CHECK_KEYIMAGES|" +
         "get_blocks_details|get_tx_pool|Transfer attempt while daemon offline)\\s*$",
     RegexOption.IGNORE_CASE,
 )
@@ -282,6 +349,36 @@ internal fun parseTransferResponse(raw: String?): String {
     if (hash.isEmpty()) throw BroadcastUnconfirmedException("transfer: no hash in the response")
     return hash
 }
+
+/**
+ * The unsigned transfer in a watch-only wallet's answer to a transfer request. Nothing was
+ * broadcast whatever the answer, so one that is missing or unreadable is a failure.
+ */
+internal fun parseUnsignedTransferResponse(raw: String?): String {
+    val json = try {
+        JSONObject(raw ?: throw SendFailedException("transfer: null response"))
+    } catch (_: org.json.JSONException) {
+        throw SendFailedException("transfer: unreadable response")
+    }
+
+    val error = json.optJSONObject("error")
+    val result = json.optJSONObject("result")
+    if (error != null && error.saysTheTransferFailed(hasResult = result != null)) {
+        throw unsentTransferError(error.optString("message"))
+    }
+
+    val unsigned = (result?.opt("tx_unsigned_hex") as? String)?.trim().orEmpty()
+    // A wallet that holds its spend key answers with a hash: it has sent the transfer
+    if (unsigned.isEmpty()) throw SendFailedException("transfer: the wallet gave no unsigned transfer")
+    return unsigned
+}
+
+// Before anything is signed there is no broadcast a lost answer could hide
+private fun unsentTransferError(message: String?): ZanoException =
+    when (val error = parseTransferError(message)) {
+        is BroadcastUnconfirmedException -> NodeUnreachableException(error.message)
+        else -> error
+    }
 
 // An error object comes with every answer, and one with code 0 and no text says nothing. It
 // says the transfer failed when it carries a code, which the engine's own errors give as text,

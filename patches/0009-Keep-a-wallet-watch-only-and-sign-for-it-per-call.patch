@@ -1,0 +1,319 @@
+From 322773704919e4fde2ea3d9b524d905b5836d613 Mon Sep 17 00:00:00 2001
+From: Rafael <rafaelekol@gmail.com>
+Date: Sun, 27 Dec 2026 16:23:57 +0600
+Subject: [PATCH] PATCH:0009 Keep a wallet watch-only and sign for it per call
+
+A wallet that is not auditable can be restored from a tracking seed and opened again as a watch-only wallet. Three plain_wallet calls hold the spend key in a wallet made in memory: the tracking seed of a secret derivation, signing a transfer a watch-only wallet built, and writing key images into a closed watch-only wallet file.
+
+submit_transfer keeps the transfer's key images before it broadcasts, so a broadcast whose answer is lost leaves the wallet able to see its inputs spent.
+
+The key-image file is named from the wallet file's name, not from the whole path cut at its last dot.
+---
+ src/currency_core/account.cpp               |  4 +-
+ src/currency_core/account.h                 |  2 +-
+ src/currency_core/currency_format_utils.cpp |  6 +-
+ src/currency_core/currency_format_utils.h   |  2 +-
+ src/wallet/plain_wallet_api.cpp             | 87 +++++++++++++++++++++
+ src/wallet/plain_wallet_api.h               | 15 ++++
+ src/wallet/wallet2.cpp                      | 51 +++++++-----
+ src/wallet/wallets_manager.cpp              |  4 +-
+ 8 files changed, 144 insertions(+), 27 deletions(-)
+
+diff --git a/src/currency_core/account.cpp b/src/currency_core/account.cpp
+index e041b80c..a14e8c9d 100644
+--- a/src/currency_core/account.cpp
++++ b/src/currency_core/account.cpp
+@@ -314,10 +314,10 @@ namespace currency
+     return true;
+   }
+   //-----------------------------------------------------------------
+-  bool account_base::restore_from_tracking_seed(const std::string& tracking_seed)
++  bool account_base::restore_from_tracking_seed(const std::string& tracking_seed, bool allow_non_auditable)
+   {
+     set_null();
+-    bool r = parse_tracking_seed(tracking_seed, m_keys.account_address, m_keys.view_secret_key, m_creation_timestamp);
++    bool r = parse_tracking_seed(tracking_seed, m_keys.account_address, m_keys.view_secret_key, m_creation_timestamp, allow_non_auditable);
+     return r;
+   }
+   //-----------------------------------------------------------------
+diff --git a/src/currency_core/account.h b/src/currency_core/account.h
+index 3bf7151d..259509df 100644
+--- a/src/currency_core/account.h
++++ b/src/currency_core/account.h
+@@ -59,7 +59,7 @@ namespace currency
+     std::string get_seed_phrase(const std::string& password, const std::vector<unsigned char>& keys_seed_binary) const;
+     std::string get_tracking_seed() const;
+     bool restore_from_seed_phrase(const std::string& seed_phrase, const std::string& seed_password);
+-    bool restore_from_tracking_seed(const std::string& tracking_seed);
++    bool restore_from_tracking_seed(const std::string& tracking_seed, bool allow_non_auditable = false);
+     bool restore_from_secret_derivation(const std::string& secrete_keys_derivation, bool is_auditable, uint64_t creation_timestamp);
+     bool get_secret_derivation(std::string& secrete_keys_derivation, bool& is_auditable, uint64_t& creation_timestamp);
+ 
+diff --git a/src/currency_core/currency_format_utils.cpp b/src/currency_core/currency_format_utils.cpp
+index e8bc679d..a8370068 100644
+--- a/src/currency_core/currency_format_utils.cpp
++++ b/src/currency_core/currency_format_utils.cpp
+@@ -1071,7 +1071,7 @@ namespace currency
+     return string_tools::get_xtype_from_string(amount, str_amount);
+   }
+   //--------------------------------------------------------------------------------
+-  bool parse_tracking_seed(const std::string& tracking_seed, account_public_address& address, crypto::secret_key& view_sec_key, uint64_t& creation_timestamp)
++  bool parse_tracking_seed(const std::string& tracking_seed, account_public_address& address, crypto::secret_key& view_sec_key, uint64_t& creation_timestamp, bool allow_non_auditable)
+   {
+     std::vector<std::string> parts;
+     boost::split(parts, tracking_seed, [](char x){ return x == ':'; } );
+@@ -1081,7 +1081,9 @@ namespace currency
+     if (!get_account_address_from_str(address, parts[0]))
+       return false;
+ 
+-    if (!address.is_auditable())
++    // A tracking seed is given out for auditable wallets only. The same text also names any
++    // other wallet without its spend key: one that is kept watch-only and signed for outside.
++    if (!address.is_auditable() && !allow_non_auditable)
+       return false;
+ 
+     if (!epee::string_tools::parse_tpod_from_hex_string(parts[1], view_sec_key))
+diff --git a/src/currency_core/currency_format_utils.h b/src/currency_core/currency_format_utils.h
+index 3f4803c9..e3cf876f 100644
+--- a/src/currency_core/currency_format_utils.h
++++ b/src/currency_core/currency_format_utils.h
+@@ -423,7 +423,7 @@ namespace currency
+   bool additional_inputs_types_validations(const transaction& tx);
+   bool check_outs_valid(const transaction& tx);
+   bool parse_amount(const std::string& str_amount, uint64_t& amount, const size_t decimal_point = CURRENCY_DISPLAY_DECIMAL_POINT);
+-  bool parse_tracking_seed(const std::string& tracking_seed, account_public_address& address, crypto::secret_key& view_sec_key, uint64_t& creation_timestamp);
++  bool parse_tracking_seed(const std::string& tracking_seed, account_public_address& address, crypto::secret_key& view_sec_key, uint64_t& creation_timestamp, bool allow_non_auditable = false);
+ 
+ 
+ 
+diff --git a/src/wallet/plain_wallet_api.cpp b/src/wallet/plain_wallet_api.cpp
+index 0a04928b..985aeb9f 100644
+--- a/src/wallet/plain_wallet_api.cpp
++++ b/src/wallet/plain_wallet_api.cpp
+@@ -988,4 +988,91 @@ namespace plain_wallet
+     acc.set_null();
+     return result;
+   }
++
++  namespace
++  {
++    const char* const SPEND_KEY_CALL_ERROR_PREFIX = "ERROR:";
++
++    // Overwrites the bytes before the string is freed: it held the secret derivation
++    void wipe(std::string& s)
++    {
++      volatile char* p = s.empty() ? nullptr : &s[0];
++      for (size_t i = 0; i < s.size(); ++i)
++        p[i] = 0;
++      s.clear();
++    }
++
++    bool account_from_derivation(const std::string& secret_derivation_hex, bool is_auditable, uint64_t creation_timestamp, currency::account_base& acc)
++    {
++      std::string binary;
++      bool r = epee::string_tools::parse_hexstr_to_binbuff(secret_derivation_hex, binary) &&
++        acc.restore_from_secret_derivation(binary, is_auditable, creation_timestamp);
++      wipe(binary);
++      if (!r)
++        acc.set_null();
++      return r;
++    }
++
++    // Runs a call on a wallet that holds the spend key and exists only in memory: it has no
++    // file, no daemon and no place in the wallets manager, and its keys are cleared after.
++    std::string with_spend_key_wallet(const std::string& secret_derivation_hex, bool is_auditable, const std::function<std::string(tools::wallet2&)>& call)
++    {
++      currency::account_base acc;
++      if (!account_from_derivation(secret_derivation_hex, is_auditable, 0, acc))
++        return std::string(SPEND_KEY_CALL_ERROR_PREFIX) + "invalid secret derivation";
++
++      std::string result;
++      tools::wallet2 w;
++      try
++      {
++        w.assign_account(acc);
++        result = call(w);
++      }
++      catch (const std::exception& e)
++      {
++        result = std::string(SPEND_KEY_CALL_ERROR_PREFIX) + e.what();
++      }
++      catch (...)
++      {
++        result = std::string(SPEND_KEY_CALL_ERROR_PREFIX) + "unknown error";
++      }
++      acc.set_null();
++      w.assign_account(acc);
++      return result;
++    }
++  }
++
++  std::string get_tracking_seed_from_derivation(const std::string& secret_derivation_hex, bool is_auditable, uint64_t creation_timestamp)
++  {
++    currency::account_base acc;
++    if (!account_from_derivation(secret_derivation_hex, is_auditable, creation_timestamp, acc))
++      return std::string(SPEND_KEY_CALL_ERROR_PREFIX) + "invalid secret derivation";
++    std::string result = acc.get_tracking_seed();
++    acc.set_null();
++    return result;
++  }
++
++  std::string sign_transfer(const std::string& secret_derivation_hex, bool is_auditable, const std::string& tx_unsigned_hex)
++  {
++    std::string tx_unsigned_blob;
++    if (!epee::string_tools::parse_hexstr_to_binbuff(tx_unsigned_hex, tx_unsigned_blob))
++      return std::string(SPEND_KEY_CALL_ERROR_PREFIX) + "tx_unsigned_hex is invalid";
++
++    return with_spend_key_wallet(secret_derivation_hex, is_auditable, [&](tools::wallet2& w)
++      {
++        currency::transaction tx{};
++        std::string tx_signed_blob;
++        w.sign_transfer(tx_unsigned_blob, tx_signed_blob, tx);
++        return epee::string_tools::buff_to_hex_nodelimer(tx_signed_blob);
++      });
++  }
++
++  std::string restore_key_images(const std::string& secret_derivation_hex, bool is_auditable, const std::string& watch_only_wallet_path, const std::string& password)
++  {
++    return with_spend_key_wallet(secret_derivation_hex, is_auditable, [&](tools::wallet2& w)
++      {
++        w.restore_key_images_in_wo_wallet(epee::string_encoding::utf8_to_wstring(watch_only_wallet_path), password);
++        return std::string(API_RETURN_CODE_OK);
++      });
++  }
+ }
+\ No newline at end of file
+diff --git a/src/wallet/plain_wallet_api.h b/src/wallet/plain_wallet_api.h
+index cfe1a6f7..8e60ce30 100644
+--- a/src/wallet/plain_wallet_api.h
++++ b/src/wallet/plain_wallet_api.h
+@@ -55,6 +55,21 @@ namespace plain_wallet
+   std::string generate_address_from_derivation(const std::string& secret_derivation_hex, bool is_auditable);
+   std::string generate_address(const std::string& seed, const std::string& seed_password);
+ 
++  // For a wallet that is kept watch-only, with its spend key brought only for the length of a
++  // call. None of the three opens a wallet in the wallets manager or writes the spend key to a
++  // file. On failure each returns "ERROR:" followed by the reason.
++
++  // The tracking seed (address:view secret key[:creation timestamp]) of the wallet the secret
++  // derivation gives: what restore() makes a watch-only wallet from.
++  std::string get_tracking_seed_from_derivation(const std::string& secret_derivation_hex, bool is_auditable, uint64_t creation_timestamp);
++  // Signs a transfer a watch-only wallet built (the tx_unsigned_hex of its transfer call).
++  // Returns the tx_signed_hex for that wallet's submit_transfer.
++  std::string sign_transfer(const std::string& secret_derivation_hex, bool is_auditable, const std::string& tx_unsigned_hex);
++  // Gives a watch-only wallet file the key images of the outputs it has seen, so that it can
++  // tell which of them are spent. The file must not be open; it is written back with its
++  // history cleared, and syncs again from its start when next opened.
++  std::string restore_key_images(const std::string& secret_derivation_hex, bool is_auditable, const std::string& watch_only_wallet_path, const std::string& password);
++
+   //callback-mode for async calls
+   typedef void (*callback_type)(uint64_t job_id, const std::string& job_response);
+   void set_callback(callback_type callback);
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index 4a13e734..c33bab8d 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -3234,7 +3234,11 @@ bool wallet2::prepare_file_names(const std::wstring& file_path)
+ {
+   m_wallet_file = file_path;
+ 
+-  m_pending_ki_file = string_tools::cut_off_extension(m_wallet_file) + L".outkey2ki";
++  // The extension is cut off the file's name only. Cut off the whole path, as it was, a name
++  // without one lost everything after the last dot of a directory above it: on Android the
++  // app's package name, which put the file outside the app's own directory.
++  boost::filesystem::path wallet_path(m_wallet_file);
++  m_pending_ki_file = (wallet_path.parent_path() / wallet_path.stem()).wstring() + L".outkey2ki";
+ 
+   // make sure file path is accessible and exists
+   boost::filesystem::path pp = boost::filesystem::path(file_path).parent_path();
+@@ -3339,7 +3343,7 @@ void wallet2::restore(const std::wstring& path, const std::string& pass, const s
+ 
+   if (tracking_wallet)
+   {
+-    r = m_account.restore_from_tracking_seed(seed_or_tracking_seed);
++    r = m_account.restore_from_tracking_seed(seed_or_tracking_seed, true /* allow_non_auditable */);
+     init_log_prefix();
+     WLT_THROW_IF_FALSE_WALLET_CMN_ERR_EX(r, "Could not load tracking wallet from a given seed: invalid tracking seed");
+     m_watch_only = true;
+@@ -3353,6 +3357,12 @@ void wallet2::restore(const std::wstring& path, const std::string& pass, const s
+ 
+   boost::system::error_code ignored_ec;
+   THROW_IF_TRUE_WALLET_EX(boost::filesystem::exists(m_wallet_file, ignored_ec), error::file_exists, epee::string_encoding::convert_to_ansii(m_wallet_file));
++  if (m_watch_only && !is_auditable())
++  {
++    // as generate() and load() do: the file a watch-only wallet keeps its key images in
++    bool stub = false;
++    load_keys2ki(true, false, stub);
++  }
+   store();
+ }
+ //----------------------------------------------------------------------------------------------------
+@@ -4542,23 +4552,9 @@ void wallet2::submit_transfer(const std::string& signed_tx_blob, currency::trans
+     }
+   }
+ 
+-  // SEND the transaction
+-
+-  try
+-  {
+-    send_transaction_to_network(tx);
+-  }
+-  catch (...)
+-  {
+-    // clear transfers flags if smth went wrong
+-    uint32_t flag = WALLET_TRANSFER_DETAIL_FLAG_SPENT | WALLET_TRANSFER_DETAIL_FLAG_COLD_SIG_RESERVATION;
+-    clear_transfers_from_flag(ft.ftp.selected_transfers, flag, "broadcasting tx " + epee::string_tools::pod_to_hex(tx_hash) + " was unsuccessful");
+-    throw;
+-  }
+-
+-  add_sent_tx_detailed_info(tx, ft.ftp.attachments, ft.ftp.prepared_destinations, ft.ftp.selected_transfers);
+-  m_tx_keys.insert(std::make_pair(tx_hash, ft.one_time_key));
+-
++  // The key images are kept before the transaction is sent: a broadcast whose answer is lost
++  // may still have gone out, and only with them does this wallet see its inputs spent and its
++  // change come back. For a transaction that never goes out they name nothing on the chain.
+   // populate and store key images from own outputs, because otherwise a watch-only wallet cannot calculate it
+   for (auto& p : pk_ki_to_be_added)
+   {
+@@ -4589,6 +4585,23 @@ void wallet2::submit_transfer(const std::string& signed_tx_blob, currency::trans
+     LOG_PRINT_L2("for tx " << tx_hash << " key image " << p.second << " was associated with transfer # " << p.first);
+   }
+ 
++  // SEND the transaction
++
++  try
++  {
++    send_transaction_to_network(tx);
++  }
++  catch (...)
++  {
++    // clear transfers flags if smth went wrong
++    uint32_t flag = WALLET_TRANSFER_DETAIL_FLAG_SPENT | WALLET_TRANSFER_DETAIL_FLAG_COLD_SIG_RESERVATION;
++    clear_transfers_from_flag(ft.ftp.selected_transfers, flag, "broadcasting tx " + epee::string_tools::pod_to_hex(tx_hash) + " was unsuccessful");
++    throw;
++  }
++
++  add_sent_tx_detailed_info(tx, ft.ftp.attachments, ft.ftp.prepared_destinations, ft.ftp.selected_transfers);
++  m_tx_keys.insert(std::make_pair(tx_hash, ft.one_time_key));
++
+   // TODO: print inputs' key images
+   print_tx_sent_message(tx, "from submit_transfer", true);
+ }
+diff --git a/src/wallet/wallets_manager.cpp b/src/wallet/wallets_manager.cpp
+index c89afc5e..ce1eac70 100644
+--- a/src/wallet/wallets_manager.cpp
++++ b/src/wallet/wallets_manager.cpp
+@@ -1178,8 +1178,8 @@ std::string wallets_manager::open_wallet(const std::wstring& path, const std::st
+     try
+     {
+       w->load(path, password);
+-      if (w->is_watch_only() && !w->is_auditable())
+-        return API_RETURN_CODE_WALLET_WATCH_ONLY_NOT_SUPPORTED;
++      // A watch-only wallet is opened as any other: it builds its transfers unsigned, and they
++      // are signed outside it (plain_wallet::sign_transfer) and handed back with submit_transfer.
+ 
+       w->get_recent_transfers_history(owr.recent_history.history, 0, txs_to_return, owr.recent_history.total_history_items, owr.recent_history.last_item_index, exclude_mining_txs);
+       //w->get_unconfirmed_transfers(owr.recent_history.unconfirmed);      
+-- 
+2.54.0
+

@@ -39,6 +39,34 @@ val wallet = ZanoWallet.Legacy(
 )
 ```
 
+**Watch-only (no spend key in the wallet file):**
+```kotlin
+// The secret key of a BIP39 phrase, 32 bytes. Wipe it after each use.
+val secretKey = ZanoKit.secretKey(mnemonic, passphrase = "")
+val wallet = ZanoKit.watchOnly(secretKey, creationTimestamp = 1700000000L)
+secretKey.fill(0)
+```
+
+It is the same wallet as `ZanoWallet.Bip39` of that phrase: the same address, the same incoming
+payments. The kit can keep `wallet.address`, `wallet.viewSecretKey` and the timestamp and build
+`ZanoWallet.WatchOnly` from them on later starts, without the phrase.
+
+A watch-only wallet sends with the secret key brought for that one call:
+
+```kotlin
+val result = kit.send(toAddress, amount = SendAmount.Value(1_000_000_000_000), secretKey = secretKey)
+secretKey.fill(0)
+```
+
+It tells a spent output from an unspent one only by its key image, which takes the secret key to
+make. It keeps the key images of what it sends itself. After it was built anew
+(`kit.builtAnewFlow`) with earlier sends behind it, or was spent from elsewhere, its balance
+counts spent outputs until:
+
+```kotlin
+kit.importKeyImages(secretKey) // closes the wallet, then syncs it again from its start
+```
+
 ### 2. Initialise ZanoKit
 
 ```kotlin

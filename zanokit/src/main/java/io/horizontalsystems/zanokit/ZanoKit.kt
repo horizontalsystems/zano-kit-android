@@ -174,7 +174,38 @@ class ZanoKit private constructor(
                 ZanoWalletApi.generateAddressFromDerivation(hex, false)
                     ?.takeIf { it.isNotEmpty() }
             }
+
+            is ZanoWallet.WatchOnly -> wallet.address
         }
+
+        /**
+         * The secret key of the wallet a BIP39 phrase gives, 32 bytes: what a watch-only
+         * wallet is made from ([watchOnly]) and what signs its sends. Wipe it after use.
+         */
+        fun secretKey(mnemonic: List<String>, passphrase: String): ByteArray =
+            deriveZanoSecretKey(mnemonic, passphrase).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+        /**
+         * The watch-only form of the wallet [secretKey] gives: its address and its private
+         * view key, without the spend key. The same wallet as [ZanoWallet.Bip39] of the phrase
+         * the key came from, so it has the same address and sees the same payments.
+         *
+         * @param secretKey from [secretKey]. The kit keeps no reference to it.
+         * @throws ZanoException when the key gives no wallet.
+         */
+        fun watchOnly(secretKey: ByteArray, creationTimestamp: Long): ZanoWallet.WatchOnly {
+            requireSecretKey(secretKey)
+            // address:view key, and the timestamp when there is one
+            val parts = ZanoWalletApi.trackingSeed(secretKey, creationTimestamp).split(":")
+            if (parts.size < 2) throw ZanoException("The engine gave no tracking seed")
+            return ZanoWallet.WatchOnly(parts[0], parts[1], creationTimestamp)
+        }
+
+        private fun requireSecretKey(secretKey: ByteArray) {
+            require(secretKey.size == SECRET_KEY_BYTES) { "The secret key is not $SECRET_KEY_BYTES bytes" }
+        }
+
+        private const val SECRET_KEY_BYTES = 32
     }
 
     private val lifecycleDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
@@ -195,6 +226,13 @@ class ZanoKit private constructor(
      * needed for it.
      */
     val openedWithPasswordFlow: StateFlow<Boolean> get() = core.openedWithPasswordFlow
+
+    /**
+     * True when the wallet's file was not there at the last start and was made from the seed
+     * again: on a first start, and after the kit found a file it could not read. A watch-only
+     * wallet has then lost the key images it kept; see [importKeyImages].
+     */
+    val builtAnewFlow: StateFlow<Boolean> get() = core.builtAnewFlow
 
     val lastBlockHeight: Long?
         get() = core.lastBlockHeight ?: storage.getBlockHeights()?.walletHeight?.takeIf { it > 0 }
@@ -308,17 +346,102 @@ class ZanoKit private constructor(
         memo: String? = null,
     ): SendResult {
         val fee = estimateFee(priority)
-        val amountValue: Long = when (amount) {
-            is SendAmount.Value -> amount.amount
-            is SendAmount.All -> {
-                val bal = core.getBalance(assetId)
-                    ?: return SendResult.NotSent(SendResult.Reason.Failed, "No balance for asset $assetId")
-                val spendable = if (assetId == ZANO_ASSET_ID) bal.unlocked - fee else bal.unlocked
-                if (spendable <= 0) return SendResult.NotSent(SendResult.Reason.InsufficientFunds, "Insufficient funds")
-                spendable
-            }
+        val amountValue = when (val value = amountToSend(assetId, amount, fee)) {
+            is AmountToSend.Value -> value.amount
+            is AmountToSend.None -> return value.result
         }
         return core.send(toAddress, assetId, amountValue, fee, memo)
+    }
+
+    /**
+     * Sends from a watch-only wallet ([ZanoWallet.WatchOnly]), as [send] does from a wallet
+     * that holds its spend key. The wallet builds the transfer; it is signed with [secretKey]
+     * in a wallet the engine makes in memory for this call, and the watch-only wallet hands
+     * it to the daemon. The secret key reaches no file.
+     *
+     * @param secretKey from [secretKey], the key of this wallet. It is the caller's: the kit
+     * keeps no reference to it past this call, and the caller wipes it.
+     */
+    suspend fun send(
+        toAddress: String,
+        assetId: String = ZANO_ASSET_ID,
+        amount: SendAmount,
+        priority: SendPriority = SendPriority.default,
+        memo: String? = null,
+        secretKey: ByteArray,
+    ): SendResult = withContext(Dispatchers.IO) {
+        try {
+            requireOwnSecretKey(secretKey)
+        } catch (e: IllegalArgumentException) {
+            return@withContext SendResult.NotSent(SendResult.Reason.Failed, e.message)
+        } catch (e: ZanoException) {
+            return@withContext SendResult.NotSent(SendResult.Reason.Failed, e.message)
+        }
+        val fee = estimateFee(priority)
+        val amountValue = when (val value = amountToSend(assetId, amount, fee)) {
+            is AmountToSend.Value -> value.amount
+            is AmountToSend.None -> return@withContext value.result
+        }
+        core.sendSigned(toAddress, assetId, amountValue, fee, memo) { unsigned ->
+            ZanoWalletApi.signTransfer(secretKey, unsigned)
+        }
+    }
+
+    /**
+     * Has a watch-only wallet learn which of its outputs are spent. It tells a spent output
+     * from an unspent one only by its key image, which takes the secret key to make, and
+     * until then counts spent outputs in its balance. The wallet keeps the key images of
+     * what it sends itself, so this is for a wallet that was built anew ([builtAnewFlow])
+     * after it had sent, and for what was spent from elsewhere.
+     *
+     * The wallet is closed, given the key images of all it has seen, and opened again; it
+     * then syncs from its start once more, which takes as long as its first sync. Call it
+     * when the wallet is synced: outputs it has not seen yet get no key image.
+     *
+     * @param secretKey as in [send].
+     * @throws ZanoException with the reason when the wallet did not take the key images.
+     * @throws IllegalStateException when the wallet is not started.
+     */
+    suspend fun importKeyImages(secretKey: ByteArray) = withContext(lifecycleDispatcher) {
+        requireOwnSecretKey(secretKey)
+        KitManager.lifecycleMutex.withLock {
+            check(started && KitManager.isRunning(kitId)) { "The wallet is not started" }
+            stopCore()
+            try {
+                core.restoreKeyImages(secretKey)
+            } finally {
+                startCore()
+            }
+        }
+    }
+
+    // A key of another wallet would sign nothing the daemon takes; it is refused before a
+    // transfer is built for it
+    private fun requireOwnSecretKey(secretKey: ByteArray) {
+        val ownAddress = core.watchOnlyAddress ?: throw ZanoException("The wallet holds its spend key")
+        requireSecretKey(secretKey)
+        val address = ZanoWalletApi.trackingSeed(secretKey, 0).substringBefore(":")
+        if (address != ownAddress) throw ZanoException("The secret key is not this wallet's")
+    }
+
+    private sealed class AmountToSend {
+        class Value(val amount: Long) : AmountToSend()
+        class None(val result: SendResult) : AmountToSend()
+    }
+
+    private fun amountToSend(assetId: String, amount: SendAmount, fee: Long): AmountToSend = when (amount) {
+        is SendAmount.Value -> AmountToSend.Value(amount.amount)
+        is SendAmount.All -> {
+            val bal = core.getBalance(assetId)
+            val spendable = bal?.let { if (assetId == ZANO_ASSET_ID) it.unlocked - fee else it.unlocked }
+            when {
+                spendable == null ->
+                    AmountToSend.None(SendResult.NotSent(SendResult.Reason.Failed, "No balance for asset $assetId"))
+                spendable <= 0 ->
+                    AmountToSend.None(SendResult.NotSent(SendResult.Reason.InsufficientFunds, "Insufficient funds"))
+                else -> AmountToSend.Value(spendable)
+            }
+        }
     }
 
     // Daemon

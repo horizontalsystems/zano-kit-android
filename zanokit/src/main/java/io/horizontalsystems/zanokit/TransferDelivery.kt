@@ -247,3 +247,26 @@ internal class SendFlow(
             }
         }
 }
+
+/**
+ * One transfer of a watch-only wallet on its way out: built and signed once, then handed to
+ * as many daemons as the send goes through. The wallet sets outputs aside when it builds a
+ * transfer, and a transfer signed twice would be two transactions, so nothing is built again
+ * once there is a signed one.
+ *
+ * @param buildUnsigned the watch-only wallet builds the transfer; nothing is sent.
+ * @param sign what holds the spend key signs it.
+ * @param submit the watch-only wallet hands the signed transfer to its daemon; gives the id.
+ */
+internal class SignedSend(
+    private val buildUnsigned: () -> String,
+    private val sign: (txUnsignedHex: String) -> String,
+    private val submit: (txSignedHex: String) -> String,
+) {
+    private var signed: String? = null
+
+    fun transfer(): String {
+        val transfer = signed ?: sign(buildUnsigned()).also { signed = it }
+        return submit(transfer)
+    }
+}

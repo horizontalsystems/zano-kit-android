@@ -68,6 +68,12 @@ extern ADDAPI uint64_t ZANO_getTimestampFromWord(const char* word, bool* passwor
 extern ADDAPI const char* ZANO_generateAddress(const char* seed, const char* seed_password);
 extern ADDAPI const char* ZANO_generateAddressFromDerivation(const char* secret_derivation_hex, bool is_auditable);
 
+// For a watch-only wallet whose spend key is brought for one call. On failure each gives
+// "ERROR:" and the reason.
+extern ADDAPI const char* ZANO_getTrackingSeedFromDerivation(const char* secret_derivation_hex, bool is_auditable, uint64_t creation_timestamp);
+extern ADDAPI const char* ZANO_signTransfer(const char* secret_derivation_hex, bool is_auditable, const char* tx_unsigned_hex);
+extern ADDAPI const char* ZANO_restoreKeyImages(const char* secret_derivation_hex, bool is_auditable, const char* watch_only_wallet_path, const char* password);
+
 #ifdef __cplusplus
 }
 #endif

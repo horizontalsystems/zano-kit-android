@@ -109,6 +109,7 @@ git am ~/StudioProjects/zano-kit-android/patches/0005-Name-the-daemon-call-in-a-
 git am ~/StudioProjects/zano-kit-android/patches/0006-Hand-the-transaction-to-the-caller-when-its-broadca.patch
 git am ~/StudioProjects/zano-kit-android/patches/0007-Change-the-daemon-address-without-racing-a-request.patch
 git am ~/StudioProjects/zano-kit-android/patches/0008-Make-the-broadcast-once.patch
+git am ~/StudioProjects/zano-kit-android/patches/0009-Keep-a-wallet-watch-only-and-sign-for-it-per-call.patch
 
 # Build-system patch (applies to zano_native_lib itself, not the Zano submodule):
 cd ~/zano_native_lib
@@ -197,7 +198,7 @@ hash string alone, while the lib holding the actual fix may show up on a single 
 
 ## Patches
 
-All patches are in `patches/` and must be applied before building (Step 3): `0001`/`0002`/`0004`/`0005`/`0006`/`0007` to the Zano source, `0003` to the `zano_native_lib` build system. The Zano patches are regenerated against each new Zano release (`git format-patch` after committing the changes onto the release tag).
+All patches are in `patches/` and must be applied before building (Step 3): `0001`/`0002`/`0004`–`0009` to the Zano source, `0003` to the `zano_native_lib` build system. The Zano patches are regenerated against each new Zano release (`git format-patch` after committing the changes onto the release tag).
 
 ### `0001-Add-generate_address-and-generate_address_from_deriv.patch`
 
@@ -373,6 +374,48 @@ offline`. **Do not drop this patch on an engine update** without changing those 
 A refused transaction is still looked up (`TransferDelivery.lookUp`), which holds without the patch:
 the wallet's own daemon is asked whether it has it, and when it does not say, the send ends as
 `SendResult.Unknown`, not as `NotSent`.
+
+### `0009-Keep-a-wallet-watch-only-and-sign-for-it-per-call.patch`
+
+For `ZanoWallet.WatchOnly`: a wallet file without the spend key, whose sends are signed with a
+secret key the caller brings for one call. The engine's wallet (`wallet2`) can do all of it
+(cold signing: `transfer` on a watch-only wallet gives `tx_unsigned_hex`, `sign_transfer`,
+`submit_transfer`), but the mobile API around it could not.
+
+- **`src/wallet/wallets_manager.cpp`** — `open_wallet` no longer answers
+  `WALLET_WATCH_ONLY_NOT_SUPPORTED` for a watch-only wallet that is not auditable. Without this
+  such a wallet could be made and never opened again.
+- **`src/currency_core/currency_format_utils.{h,cpp}`, `account.{h,cpp}`** — `parse_tracking_seed`
+  and `restore_from_tracking_seed` take `allow_non_auditable` (default `false`, upstream
+  behaviour). A tracking seed (`address:view secret key[:timestamp]`) was accepted for auditable
+  addresses only.
+- **`src/wallet/wallet2.cpp`**
+  - `restore` passes `allow_non_auditable` and opens the key-image file (`wallet.outkey2ki`) of a
+    watch-only wallet before the first store, as `generate` and `load` do.
+  - `prepare_file_names` cuts the extension off the wallet file's name only. It cut it off the
+    whole path, so for a file without one (`…/wallets/wallet`) the key-image file landed at the
+    last dot of a directory above: `/data/user/0/io.horizontalsystems` + `.outkey2ki`, outside
+    the app's directory, and the wallet did not open.
+  - `submit_transfer` keeps the transfer's key images **before** it broadcasts. Upstream kept
+    them after, so a broadcast whose answer was lost left the wallet without them: the transfer
+    could be in the network while the wallet still counted its inputs and never saw its change.
+- **`src/wallet/plain_wallet_api.{h,cpp}`** — three calls that hold the spend key in a `wallet2`
+  made in memory (no file, no daemon, not in the wallets manager), from the secret derivation:
+  - `get_tracking_seed_from_derivation`
+  - `sign_transfer`: `tx_unsigned_hex` in, `tx_signed_hex` out.
+  - `restore_key_images`: `wallet2::restore_key_images_in_wo_wallet` on a closed watch-only
+    wallet file. It clears the file's history, so the wallet syncs again from its start.
+  Each answers `ERROR:` and the reason on failure.
+
+The kit side is `ZanoKit.watchOnly`, `send(…, secretKey)` and `importKeyImages`. `SignedSend`
+builds and signs a transfer once and submits the same signed transfer again after a daemon that
+did not answer before the broadcast. `readCallUnansweredPattern` names the key-image check
+`submit_transfer` makes before it broadcasts (`call_COMMAND_RPC_COMMAND_RPC_CHECK_KEYIMAGES`):
+**if an engine update renames that call, an unanswered check reads as an unconfirmed broadcast**
+(`SendResult.Unknown`), which is safe but wrong.
+
+What a watch-only wallet does not do: it does not decrypt the comment of a transfer it sent, and
+after it is built anew (`builtAnewFlow`) it counts spent outputs until `importKeyImages`.
 
 ---
 

@@ -55,6 +55,21 @@ namespace plain_wallet
   std::string generate_address_from_derivation(const std::string& secret_derivation_hex, bool is_auditable);
   std::string generate_address(const std::string& seed, const std::string& seed_password);
 
+  // For a wallet that is kept watch-only, with its spend key brought only for the length of a
+  // call. None of the three opens a wallet in the wallets manager or writes the spend key to a
+  // file. On failure each returns "ERROR:" followed by the reason.
+
+  // The tracking seed (address:view secret key[:creation timestamp]) of the wallet the secret
+  // derivation gives: what restore() makes a watch-only wallet from.
+  std::string get_tracking_seed_from_derivation(const std::string& secret_derivation_hex, bool is_auditable, uint64_t creation_timestamp);
+  // Signs a transfer a watch-only wallet built (the tx_unsigned_hex of its transfer call).
+  // Returns the tx_signed_hex for that wallet's submit_transfer.
+  std::string sign_transfer(const std::string& secret_derivation_hex, bool is_auditable, const std::string& tx_unsigned_hex);
+  // Gives a watch-only wallet file the key images of the outputs it has seen, so that it can
+  // tell which of them are spent. The file must not be open; it is written back with its
+  // history cleared, and syncs again from its start when next opened.
+  std::string restore_key_images(const std::string& secret_derivation_hex, bool is_auditable, const std::string& watch_only_wallet_path, const std::string& password);
+
   //callback-mode for async calls
   typedef void (*callback_type)(uint64_t job_id, const std::string& job_response);
   void set_callback(callback_type callback);

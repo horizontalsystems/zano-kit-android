@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -55,6 +57,11 @@ class ZanoCore(
     /** The daemon the wallet syncs from. The kit changes it itself when a send needs another one. */
     val daemonAddressFlow: StateFlow<String> = _daemonAddressFlow
     val daemonAddress: String get() = _daemonAddressFlow.value
+
+    private val _builtAnewFlow = MutableStateFlow(false)
+
+    /** True when the wallet's file was not there at the last start and was made from the seed. */
+    val builtAnewFlow: StateFlow<Boolean> = _builtAnewFlow
 
     private val _openedWithPasswordFlow = MutableStateFlow(false)
 
@@ -161,15 +168,23 @@ class ZanoCore(
         val restore: () -> String?
         when (wallet) {
             is ZanoWallet.Bip39 -> {
-                walletFile = File("$workingDir/wallets/wallet")
+                walletFile = walletFile(workingDir)
                 open = { password -> ZanoWalletApi.openWallet("wallet", password) }
                 restore = { restoreFromBip39(wallet) }
             }
 
             is ZanoWallet.Legacy -> {
-                walletFile = File("$workingDir/wallet")
+                walletFile = walletFile(workingDir)
                 open = { password -> ZanoWalletApi.openWallet(walletFile.path, password) }
                 restore = { ZanoWalletApi.restoreWallet(wallet.seed, walletFile.path, walletPassword, wallet.seedPassword) }
+            }
+
+            // Restored from its tracking seed, to the place a BIP39 wallet has. Its key images
+            // are in wallet.outkey2ki beside the file
+            is ZanoWallet.WatchOnly -> {
+                walletFile = walletFile(workingDir)
+                open = { password -> ZanoWalletApi.openWallet("wallet", password) }
+                restore = { ZanoWalletApi.restoreWallet(wallet.trackingSeed, "wallet", walletPassword, "") }
             }
         }
         val walletExisted = ZanoWalletApi.isWalletExist(walletFile.path)
@@ -178,24 +193,36 @@ class ZanoCore(
         } else {
             restore()
         }
+        _builtAnewFlow.value = !walletExisted
         return WalletFileOpening.openedWallet(openResult) to walletExisted
     }
 
+    private fun walletFile(workingDir: String) = when (wallet) {
+        is ZanoWallet.Bip39, is ZanoWallet.WatchOnly -> File("$workingDir/wallets/wallet")
+        is ZanoWallet.Legacy -> File("$workingDir/wallet")
+    }
+
     private fun finishStart(resultObj: JSONObject, walletExisted: Boolean) {
-        // BIP39: detect creation-timestamp drift against persisted value.
-        if (wallet is ZanoWallet.Bip39) {
+        // Detect creation-timestamp drift against persisted value.
+        val creationTimestamp = when (wallet) {
+            is ZanoWallet.Bip39 -> wallet.creationTimestamp
+            is ZanoWallet.WatchOnly -> wallet.creationTimestamp
+            is ZanoWallet.Legacy -> null
+        }
+        if (creationTimestamp != null) {
             val stored = storage.getCreationTimestamp()
-            if (walletExisted && stored != null && stored != wallet.creationTimestamp) {
+            if (walletExisted && stored != null && stored != creationTimestamp) {
                 walletClosing()
                 api.closeWallet()
                 throw RestoreHeightDontMatchException()
             }
-            if (stored == null || stored != wallet.creationTimestamp) {
-                storage.saveCreationTimestamp(wallet.creationTimestamp)
+            if (stored == null || stored != creationTimestamp) {
+                storage.saveCreationTimestamp(creationTimestamp)
             }
         }
 
         walletAddress = resultObj.optJSONObject("wi")?.optString("address") ?: ""
+        fileIsWatchOnly = resultObj.optJSONObject("wi")?.optBoolean("is_watch_only") ?: false
 
         _restoreHeight = wallet.restoreHeight
 
@@ -522,6 +549,68 @@ class ZanoCore(
         return result
     }
 
+    /**
+     * Sends from a watch-only wallet: it builds the transfer, [sign] signs it, and it hands
+     * the signed transfer to the daemon. The transfer is built and signed once; a daemon that
+     * did not answer before the broadcast is followed by the same signed transfer on another.
+     */
+    suspend fun sendSigned(
+        toAddress: String,
+        assetId: String,
+        amount: Long,
+        fee: Long,
+        memo: String?,
+        sign: (txUnsignedHex: String) -> String,
+    ): SendResult = signedSendMutex.withLock {
+        val signedSend = SignedSend(
+            buildUnsigned = { api.transferUnsigned(toAddress, assetId, amount, fee, comment = memo) },
+            sign = sign,
+            submit = api::submitTransfer,
+        )
+        val result = try {
+            SendFlow(
+                transfer = signedSend::transfer,
+                otherDaemonThatAnswers = ::otherDaemonThatAnswers,
+                setDaemon = ::setDaemonAddress,
+                deliver = { transferDelivery().deliver(it) },
+            ).run()
+        } finally {
+            // What the wallet set aside for a transfer that is not out is free again. After a
+            // broadcast the engine has marked the outputs spent or let them go itself.
+            runCatching { api.clearColdSigReservation() }
+        }
+        if (result is SendResult.Sent) {
+            storage.saveSentTransfer(result.transactionHash, assetId, amount, toAddress)
+            refresh()
+        }
+        result
+    }
+
+    /** What the engine says of the open wallet's file: that it holds no spend key. */
+    @Volatile
+    internal var fileIsWatchOnly = false
+        private set
+
+    /** The address of a watch-only wallet; null for a wallet that holds its spend key. */
+    val watchOnlyAddress: String? get() = (wallet as? ZanoWallet.WatchOnly)?.address
+
+    // One signed send at a time: letting go of what a transfer set aside lets go of all of it
+    private val signedSendMutex = Mutex()
+
+    /**
+     * Writes the key images of the outputs the closed watch-only wallet has seen into its
+     * file. The wallet syncs again from its start when it is next opened.
+     */
+    fun restoreKeyImages(secretDerivation: ByteArray) {
+        check(wallet is ZanoWallet.WatchOnly) { "The wallet holds its spend key" }
+        try {
+            ZanoWalletApi.restoreKeyImages(secretDerivation, walletFile(walletDir()).path, walletPassword)
+        } catch (e: ZanoException) {
+            // A wallet that has seen no output has nothing a key image could be made of
+            if (e.message?.contains(NOTHING_SEEN) != true) throw e
+        }
+    }
+
     // The fastest of the other daemons the kit may use that is ready for a wallet
     private suspend fun otherDaemonThatAnswers(): String? {
         val others = fallbackDaemonAddresses() - daemonAddress
@@ -557,5 +646,8 @@ class ZanoCore(
 
     fun walletDirPath(): String = walletDir()
 }
+
+// The engine's words for a watch-only wallet file without a single output in it
+private const val NOTHING_SEEN = "has been reset or not yet synced"
 
 class RestoreHeightDontMatchException : ZanoException("restore_height_dont_match")
